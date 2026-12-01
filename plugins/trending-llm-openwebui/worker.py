@@ -31,7 +31,7 @@ RUN_DIR = Path(E("PLUGIN_RUN_DIR", "/root/.colab-playground/runs/manual"))
 STATUS_FILE = Path(E("PLUGIN_STATUS_FILE", str(RUN_DIR / "status.json")))
 HEARTBEAT = E("PLUGIN_HEARTBEAT", "")
 
-PRESET = (E("PLUGIN_INPUT_PRESET", "Qwen3.8-27B [L4]") or "Qwen3.8-27B [L4]").strip()
+PRESET = (E("PLUGIN_INPUT_PRESET", "Inkling-2-Mini-Vision [L4]") or "Inkling-2-Mini-Vision [L4]").strip()
 CUSTOM_REPO = (E("PLUGIN_INPUT_CUSTOM_REPO", "") or "").strip()
 QUANT_PREF = (E("PLUGIN_INPUT_QUANT", "auto") or "auto").strip()
 CTX_SIZE = int(float(E("PLUGIN_INPUT_CTX_SIZE", "16384") or 16384))
@@ -42,6 +42,13 @@ LLAMA_PORT = int(float(E("PLUGIN_INPUT_API_PORT", "8000") or 8000))
 HF_TOKEN = (E("PLUGIN_HF_TOKEN", "") or "").strip()
 
 PRESET_REPOS: dict[str, str] = {
+    "Inkling-2-Mini-Vision [L4]": "unsloth/Inkling-2-Mini-GGUF",
+    "Inkling-2-Mini-Uncensored [L4]": "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+    "Ternary-Bonsai-2.5-27B [T4/L4]": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+    "Qwen3.8-27B-NariQ [T4/L4]": "nari-labs/Qwen3.8-27B-NariQ-GGUF",
+    "Qwen3.8-27B-Abliterated [L4]": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+    "Hy-MT3-30B-A3B-Translate [L4]": "tencent/Hy-MT3-30B-A3B-GGUF",
+    "MiMo-V2.6-Distill-9B [T4/L4]": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
     "Qwen3.8-27B [L4]": "unsloth/Qwen3.8-27B-GGUF",
     "Gemma-4-26B-A4B-Vision [L4]": "unsloth/gemma-4-26B-A4B-it-GGUF",
     "GLM-4.7-Flash [L4]": "unsloth/GLM-4.7-Flash-GGUF",
@@ -341,18 +348,34 @@ def _strip_shard_suffix(stem: str) -> str:
     return m.group(1) if m else stem
 
 
+def _is_aux_gguf(path: str) -> bool:
+    low = path.lower()
+    base = low.rsplit("/", 1)[-1]
+    if "experimental/" in low or low.startswith("dspark/"):
+        return True
+    if base.startswith("dspark-") or "-lora" in base or base.endswith("-mtp.gguf"):
+        return True
+    return False
+
+
 def _quant_label(path: str) -> Optional[str]:
     base = path.rsplit("/", 1)[-1]
     if not base.lower().endswith(".gguf"):
         return None
-    tokens = re.split(r"[-.]", _strip_shard_suffix(base[:-5]))
+    stem = _strip_shard_suffix(base[:-5])
+    # Handle NariQ-style bpw labels such as "Qwen3.8-27B-NariQ-3.0bpw"
+    m_bpw = re.search(r"-(\d+(?:\.\d+)?bpw)$", stem, re.IGNORECASE)
+    if m_bpw:
+        return m_bpw.group(1).upper()
+    tokens = re.split(r"[-.]", stem)
     for i in range(len(tokens) - 1, -1, -1):
         u = tokens[i].upper()
         if u in ("F16", "F32", "BF16") or u.startswith("MXFP4") or (
-            any(u.startswith(p) for p in ("IQ", "TQ", "Q")) and any(ch.isdigit() for ch in u)
+            any(u.startswith(p) for p in ("PTQ", "PQ", "IQ", "TQ", "Q"))
+            and any(ch.isdigit() for ch in u)
         ):
-            if i > 0 and tokens[i - 1].lower() == "ud":
-                return "UD-" + u
+            if i > 0 and tokens[i - 1].lower() in ("ud", "ad"):
+                return tokens[i - 1].upper() + "-" + u
             return u
     return None
 
@@ -372,6 +395,8 @@ def plan_gguf(repo_id: str, vram_mib: float) -> dict[str, Any]:
             continue
         if "mmproj" in rf.rsplit("/", 1)[-1].lower():
             mmprojs.append((rf, sz))
+            continue
+        if _is_aux_gguf(rf):
             continue
         label = _quant_label(rf)
         if not label:
