@@ -25,11 +25,13 @@ to ``colab exec --env``; it is never logged or written to disk.
 Mechanism adapted from github.com/mizorewww/colab-account-changer (MIT).
 """
 
+import contextlib
 import json
 import os
 import re
 import sys
 import threading
+import time
 
 COLAB_SERVICE = "google-colab-cli"
 COLAB_USER = "oauth_token"
@@ -116,30 +118,83 @@ def kr_get(service, user):
     return result[0]
 
 
+@contextlib.contextmanager
+def _keyring_lock():
+    """Serialize keyring mutations across concurrent helper subprocesses.
+
+    macOS Keychain's `set_password` races with `-25299` (`errSecDuplicateItem` /
+    `PasswordSetError`) when two helpers refresh and write the same slot at once.
+    """
+    try:
+        import fcntl  # noqa: PLC0415
+    except ImportError:
+        yield
+        return
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    lock_dir = os.path.join(base, "colab-playground")
+    fh = None
+    try:
+        os.makedirs(lock_dir, exist_ok=True)
+        fh = open(os.path.join(lock_dir, ".keyring.lock"), "a+")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def _kr_set_unlocked(service, user, value):
+    keyring = _keyring()
+    last_exc = None
+    for attempt in range(3):
+        try:
+            keyring.set_password(service, user, value)
+            return
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.15 * (attempt + 1))
+    raise Fail("keyring_unavailable", "keyring write failed (%s)" % type(last_exc).__name__)
+
+
 def kr_set(service, user, value):
     # Mutations are synchronous: a timed-out write could land after a rollback.
-    keyring = _keyring()
-    try:
-        keyring.set_password(service, user, value)
-    except Exception as exc:  # noqa: BLE001
-        raise Fail("keyring_unavailable", "keyring write failed (%s)" % type(exc).__name__)
+    with _keyring_lock():
+        _kr_set_unlocked(service, user, value)
 
 
 def kr_delete(service, user):
     keyring = _keyring()
     ignorable = _delete_error_types(keyring)
-    try:
-        keyring.delete_password(service, user)
-    except ignorable:
-        pass
-    except Exception as exc:  # noqa: BLE001
-        raise Fail("keyring_unavailable", "keyring delete failed (%s)" % type(exc).__name__)
+    with _keyring_lock():
+        try:
+            keyring.delete_password(service, user)
+        except ignorable:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            raise Fail("keyring_unavailable", "keyring delete failed (%s)" % type(exc).__name__)
 
 
 def kr_set_verified(service, user, value):
-    kr_set(service, user, value)
-    if kr_get(service, user) != value:
-        raise Fail("keyring_unavailable", "keyring write could not be verified")
+    with _keyring_lock():
+        _kr_set_unlocked(service, user, value)
+        if kr_get(service, user) != value:
+            raise Fail("keyring_unavailable", "keyring write could not be verified")
 
 
 def account_user(account_id):
@@ -388,11 +443,16 @@ def credential_for(account_id, slot_raw):
     creds, token_json = refreshed(source)
     if token_json != source:
         # A switch, an add or a removal can land while the refresh is on the
-        # wire: write back only over the same account.
-        if use_slot and same_identity(read_slot(), source):
-            kr_set_verified(COLAB_SERVICE, COLAB_USER, token_json)
-        if same_identity(read_account(account_id), source):
-            kr_set_verified(VAULT_SERVICE, user, token_json)
+        # wire: write back only over the same account. Best-effort: a transient
+        # keychain write error should not break read-only usage/assignments calls
+        # when we already have fresh credentials in memory.
+        try:
+            if use_slot and same_identity(read_slot(), source):
+                kr_set_verified(COLAB_SERVICE, COLAB_USER, token_json)
+            if same_identity(read_account(account_id), source):
+                kr_set_verified(VAULT_SERVICE, user, token_json)
+        except Fail:
+            pass
     return creds
 
 
