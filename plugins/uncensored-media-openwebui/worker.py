@@ -300,10 +300,10 @@ LORA_DIR.mkdir(parents=True, exist_ok=True)
 
 AR_IMAGE = {
     "1:1": (1024, 1024),
-    "3:4": (896, 1152),
-    "4:3": (1152, 896),
-    "9:16": (768, 1344),
-    "16:9": (1344, 768),
+    "3:4": (928, 1232),
+    "4:3": (1232, 928),
+    "9:16": (832, 1472),
+    "16:9": (1472, 832),
 }
 
 AR_VIDEO = {
@@ -326,12 +326,12 @@ MODELS: dict[str, dict[str, Any]] = {
     "qwen-image-2.1-uncensored": {
         "repo": "Qwen/Qwen-Image-2.1",
         "lora_repo": "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1",
-        "lora_weight": "chatrlabs-omni-turbo-8step-fp32.safetensors",
+        "lora_weight": "chatrlabs-omni-lora-v0.1-bf16.safetensors",
         "kind": "t2i",
-        "steps": 8,
-        "guidance": 3.5,
+        "steps": 28,
+        "guidance": 4.0,
         "est_gb": 30.0,
-        "desc": "Qwen-Image-2.1 + 未审查 8-step LoRA",
+        "desc": "Qwen-Image-2.1 + 未审查 BF16 LoRA（28步高画质）",
     },
     "z-image-turbo": {
         "repo": "Tongyi-MAI/Z-Image-Turbo",
@@ -798,8 +798,11 @@ def _generate_image_locked(
         call_kwargs["height"] = h
     if guidance >= 0:
         call_kwargs["guidance_scale"] = guidance
+    # QwenImage*Pipeline only activates true_cfg_scale when negative_prompt is non-empty.
     if opts["neg"]:
         call_kwargs["negative_prompt"] = opts["neg"]
+    elif guidance > 1.0:
+        call_kwargs["negative_prompt"] = " "
     if opts.get("lora") and opts["lora"].lower() not in ("off", "none", "clear"):
         call_kwargs["cross_attention_kwargs"] = {"scale": float(opts.get("lora_scale", 0.85))}
     step_cb = _make_step_cb(steps, t0, emit, every=max(1, steps // 4))
