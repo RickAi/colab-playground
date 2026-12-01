@@ -21,7 +21,7 @@ use colab_playground_core::{
     CancelToken, ErrorKind,
     backend::Backend,
     guard::{Concern, Decision, Limit},
-    mock::{MockFailures, MockScenario},
+    mock::{MockAccount, MockFailures, MockRuntime, MockScenario},
     provision::ProvisionEvent,
     sessions::Accelerator,
 };
@@ -597,6 +597,61 @@ fn the_guard_warns_then_stops_as_time_passes(cx: &mut TestAppContext) {
     ));
     assert!(app.shown(colab_playground::ui::pages::sessions::ENDED_SELECTOR));
     let _ = Decision::Ok;
+}
+
+#[gpui::test]
+fn the_guard_keeps_watching_an_account_whose_runtimes_could_not_be_listed(cx: &mut TestAppContext) {
+    // The one runtime the app manages is on ada@example.com; lin@example.com is listed and has
+    // none, so a list that leaves ada@example.com out shows nothing the app manages.
+    let scenario = MockScenario {
+        accounts: vec![
+            MockAccount {
+                email: "ada@example.com".into(),
+                balance_cu: 100.0,
+            },
+            MockAccount {
+                email: "lin@example.com".into(),
+                balance_cu: 50.0,
+            },
+        ],
+        runtimes: vec![MockRuntime {
+            account: 0,
+            name: Some("a100-7f3a".into()),
+            cli_name: None,
+            accelerator: Accelerator::A100,
+            managed: true,
+            run: None,
+        }],
+    };
+    let mut app = TestApp::with(cx, Options::scenario(scenario));
+    app.set_failures(MockFailures {
+        unlisted_accounts: vec!["ada@example.com".into()],
+        ..MockFailures::default()
+    });
+    app.advance(Duration::from_secs(60));
+    assert!(
+        app.read(|state, _| state.runtimes().ready().is_some_and(|view| {
+            view.errors.len() == 1 && !view.runtimes.iter().any(|runtime| runtime.managed)
+        })),
+        "the list leaves ada@example.com out"
+    );
+
+    app.advance(Duration::from_secs(125 * 60));
+    let ended = app.read(|state, _| {
+        state
+            .ended()
+            .iter()
+            .find(|e| e.label == "a100-7f3a")
+            .cloned()
+    });
+    let ended = ended.expect("stopped at the limit, though its account could not be listed");
+    assert!(matches!(
+        ended.reason,
+        EndReason::Guard(Concern::Limit {
+            limit: Limit::Runtime,
+            ..
+        })
+    ));
 }
 
 #[gpui::test]

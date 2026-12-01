@@ -10,7 +10,10 @@ use ely_gpui_component::{
     theme::{ActiveTheme, TextSize},
     typography::Paragraph,
 };
-use gpui::{AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, div};
+use gpui::{
+    AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, div,
+    prelude::FluentBuilder as _,
+};
 
 use crate::{
     errors, format,
@@ -115,6 +118,9 @@ pub(super) fn render(
         )
     });
     let mut dialog = Dialog::new("quit", tr(cx, title), Layer::Overlay.close(handle))
+        // Closed during "Stop all", the prompt does not quit, and stops nothing it has not
+        // started yet. A click outside, easily made by accident, must not decide that.
+        .when(stopping, Dialog::held)
         .child(
             div()
                 .flex()

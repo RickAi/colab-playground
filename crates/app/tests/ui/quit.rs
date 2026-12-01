@@ -2,6 +2,7 @@
 //! nothing bills, or stays and shows what bills or that the app could not check.
 //!
 //! A close while a listing refreshes the list shown waits for that listing in the same way.
+//! Once "Stop all" is under way, a click outside the prompt does not interrupt it.
 //!
 //! Start-up runs without a window ([`Launch`]), since opening one runs the executor and the
 //! start-up loads would arrive first. The prompt's wording is checked in a window, closing
@@ -385,4 +386,28 @@ fn closing_during_a_refresh_lists_what_is_already_known(cx: &mut TestAppContext)
     );
     app.settle();
     assert!(!app.read(|state, _| state.quit_approved()));
+}
+
+#[gpui::test]
+fn a_click_outside_does_not_interrupt_stop_all(cx: &mut TestAppContext) {
+    // The demo scenario has runtimes billing, so a quit asks first.
+    let mut app = TestApp::new(cx);
+    app.update(|state, cx| state.request_quit(cx));
+    assert!(app.read(|state, _| quit_prompt(state).is_some()));
+    app.click_outside_dialog();
+    assert!(
+        app.read(|state, _| quit_prompt(state).is_none() && !state.quit_approved()),
+        "before Stop all, a click outside cancels the quit"
+    );
+
+    app.update(|state, cx| state.request_quit(cx));
+    // Drawn while it stops: a headless backend call runs to its end only at the next settle,
+    // which comes after the click has been handled.
+    app.update_and_draw(|state, cx| state.quit_stopping_all(cx));
+    assert!(app.read(|state, _| state.is_stopping_all()));
+    app.click_outside_dialog();
+    assert!(
+        app.read(|state, _| state.quit_approved()),
+        "everything was stopped, then the app quit"
+    );
 }

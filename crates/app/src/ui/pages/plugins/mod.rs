@@ -1,11 +1,11 @@
-//! The Plugins page: the installed list (built-in ones marked), enable / disable / remove,
-//! install from a folder or Git URL, the Hugging Face token, and — in place of the list — the
-//! run form and the run view.
+//! The Plugins page: the installed list (built-in ones marked), enable / disable / remove, the
+//! folders that failed to load, install from a folder or Git URL, the Hugging Face token, and —
+//! in place of the list — the run form and the run view.
 
 mod form;
 mod run;
 
-use colab_playground_core::plugins::{PluginInfo, PluginSource};
+use colab_playground_core::plugins::{PluginFailure, PluginInfo, PluginSource};
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant},
     data_display::{Badge, Tone},
@@ -22,17 +22,28 @@ use gpui::{
 };
 
 use crate::{
+    errors,
     i18n::{keys, tr, tr_args},
     route::Route,
-    state::{AppState, Load, Op, PluginView, RunPhase},
+    state::{AppState, Load, Op, PluginView, RunPhase, failed_op},
     ui::{Inputs, error_view, tagged},
 };
 
-pub use form::{RUN_START, hf_result_selector};
-pub use run::{ENDPOINT_SELECTOR, RUN_CANCEL, RUN_SESSION_UNKNOWN_SELECTOR, RUN_STOP};
+pub use form::{RUN_DRIVE, RUN_START, RUN_TARGET_DRIVE, hf_result_selector};
+pub use run::{
+    DRIVE_CONTINUE, DRIVE_OPEN, ENDPOINT_SELECTOR, RUN_CANCEL, RUN_DRIVE_STEP,
+    RUN_SESSION_UNKNOWN_SELECTOR, RUN_STOP,
+};
 
 /// Selector of the install source's Check button.
 pub const INSTALL_CHECK: &str = "plugin-check";
+/// Selector of the link to the list of community plugins.
+pub const COMMUNITY_LINK: &str = "plugin-community";
+/// Released apps keep opening this path on `main`, so the list must stay where it is.
+pub const COMMUNITY_PLUGINS_PAGE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/COMMUNITY_PLUGINS.md"
+);
 /// Selector of a plugin's card: `plugin <id>`.
 pub fn plugin_selector(id: &str) -> String {
     format!("plugin {id}")
@@ -45,6 +56,20 @@ pub fn remove_selector(id: &str) -> String {
 }
 pub fn enable_selector(id: &str) -> String {
     format!("plugin-enabled {id}")
+}
+/// Selector of a plugin's "Show on Overview" switch: `plugin-overview <id>`.
+pub fn overview_selector(id: &str) -> String {
+    format!("plugin-overview {id}")
+}
+/// Selector of the card of a folder that failed to load: `plugin-failed <folder>`.
+pub fn failed_selector(folder: &str) -> String {
+    format!("plugin-failed {folder}")
+}
+pub fn check_failed_selector(folder: &str) -> String {
+    format!("plugin-failed-check {folder}")
+}
+pub fn remove_failed_selector(folder: &str) -> String {
+    format!("plugin-failed-remove {folder}")
 }
 
 pub fn render(state: &AppState, handle: &Entity<AppState>, inputs: &Inputs, cx: &App) -> Page {
@@ -97,9 +122,14 @@ fn list(state: &AppState, handle: &Entity<AppState>, inputs: &Inputs, cx: &App) 
         );
     }
     page = match state.plugins() {
-        Load::Ready(list) => {
-            page.children(list.iter().map(|info| plugin_card(info, state, handle, cx)))
-        }
+        Load::Ready(list) => page
+            .children(list.iter().map(|info| plugin_card(info, state, handle, cx)))
+            .children(
+                state
+                    .failed_plugins()
+                    .iter()
+                    .map(|failure| failed_card(failure, state, handle, cx)),
+            ),
         Load::Failed(error) => {
             page.child(error_view::alert("plugins", None, error, None, handle, cx))
         }
@@ -155,6 +185,19 @@ fn plugin_card(
             state.set_plugin_enabled(toggle_id.clone(), on, cx)
         })
     });
+    let on_overview = {
+        let (handle, id) = (handle.clone(), id.clone());
+        Switch::new(
+            SharedString::from(format!("plugin-overview-{id}")),
+            state.shown_on_overview(&id),
+        )
+        .name(tr(cx, keys::PLUGIN_ON_OVERVIEW))
+        .on_change(move |on, _, cx| {
+            handle.update(cx, |state, cx| {
+                state.set_shown_on_overview(id.clone(), on, cx)
+            })
+        })
+    };
     let remove = {
         let (handle, id) = (handle.clone(), id.clone());
         let button = Button::new(
@@ -221,7 +264,86 @@ fn plugin_card(
                                     .child(tr(cx, keys::PLUGIN_ENABLED)),
                             ),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(tagged(overview_selector(&id), on_overview))
+                            .child(
+                                div()
+                                    .text_size(theme.text_size(TextSize::Sm))
+                                    .child(tr(cx, keys::PLUGIN_ON_OVERVIEW)),
+                            ),
+                    )
                     .child(tagged(remove_selector(&id), remove)),
+            ),
+    )
+    .w_full()
+    .into_any_element()
+}
+
+/// A folder of the plugins directory that holds no plugin this version can load: why, a way to
+/// read it again once fixed, and a way to delete it.
+fn failed_card(
+    failure: &PluginFailure,
+    state: &AppState,
+    handle: &Entity<AppState>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let folder = failure.folder.clone();
+    let explained = errors::explain(&failure.error, false, cx);
+    let title = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_size(theme.text_size(TextSize::Lg))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(folder.clone()),
+        )
+        .child(Badge::new(tr(cx, keys::PLUGIN_UNLOADABLE)).tone(Tone::Danger));
+    let check = {
+        let handle = handle.clone();
+        Button::new(
+            SharedString::from(format!("check-failed-{folder}")),
+            tr(cx, keys::ACTION_CHECK_AGAIN),
+        )
+        .size(ControlSize::Sm)
+        .icon(IconName::RefreshCw)
+        .on_click(move |_, _, cx| handle.update(cx, |state, cx| state.refresh_plugins(cx)))
+    };
+    let remove = {
+        let (handle, folder) = (handle.clone(), folder.clone());
+        Button::new(
+            SharedString::from(format!("remove-failed-{folder}")),
+            tr(cx, keys::ACTION_REMOVE),
+        )
+        .variant(ButtonVariant::Ghost)
+        .size(ControlSize::Sm)
+        .disabled(state.is_busy(failed_op(&folder)))
+        .on_click(move |_, _, cx| {
+            handle.update(cx, |state, cx| {
+                state.request_remove_failed_plugin(folder.clone(), cx)
+            })
+        })
+    };
+    tagged(
+        failed_selector(&folder),
+        Card::new()
+            .child(title)
+            .child(InlineMessage::new(Severity::Danger, explained.message))
+            .children(explained.detail.map(Caption::new))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(tagged(check_failed_selector(&folder), check))
+                    .child(tagged(remove_failed_selector(&folder), remove)),
             ),
     )
     .w_full()
@@ -240,7 +362,15 @@ fn install_card(
     Card::new()
         .header(
             CardHeader::new(tr(cx, keys::PLUGIN_INSTALL_TITLE))
-                .description(tr(cx, keys::PLUGIN_INSTALL_HINT)),
+                .description(tr(cx, keys::PLUGIN_INSTALL_HINT))
+                .action(tagged(
+                    COMMUNITY_LINK,
+                    Button::new(COMMUNITY_LINK, tr(cx, keys::PLUGIN_COMMUNITY))
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .icon(IconName::ExternalLink)
+                        .on_click(|_, _, cx| cx.open_url(COMMUNITY_PLUGINS_PAGE)),
+                )),
         )
         .child(
             div()
@@ -328,4 +458,22 @@ fn token_card(
     )
     .w_full()
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::COMMUNITY_PLUGINS_PAGE;
+
+    #[test]
+    fn the_community_link_opens_a_file_of_this_repository() {
+        let file = COMMUNITY_PLUGINS_PAGE
+            .strip_prefix(concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/"))
+            .expect("a file on main of this repository");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(file);
+        assert!(path.is_file(), "{} is missing", path.display());
+    }
 }

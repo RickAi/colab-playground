@@ -6,9 +6,11 @@
 //! with a `CancelToken`, and applies the result on the foreground.
 
 mod accounts;
+mod control;
 mod defaults;
 mod environment;
 mod feedback;
+mod operations;
 mod ops;
 mod plugins;
 mod provision;
@@ -46,14 +48,17 @@ pub use environment::{
     Checklist, EnvironmentStep, InstallPhase, InstallState, Step, StepState, checklist,
     install_methods,
 };
-pub use feedback::{ASK_AGAIN_AFTER, MOST_ASKS, PROJECT_PAGE, READY_BEFORE_ASKING, feedback_page};
+pub use feedback::{
+    ASK_AGAIN_AFTER, MOST_ASKS, PROJECT_PAGE, READY_BEFORE_ASKING, SPONSOR_PAGE, feedback_page,
+};
+pub use operations::{CODE_POLL, ENDED_OPERATIONS_KEPT, OUTPUT_KEPT, RUNNING_CODE_LIMIT};
 pub use ops::{Op, key_of};
-pub use plugins::{HF_TOKEN, InstallPrompt, RemovePrompt, is_git_source};
+pub use plugins::{HF_TOKEN, InstallPrompt, RemovePrompt, failed_op, is_git_source};
 pub use provision::{LimitReached, NewSession, ProvisionPhase, ProvisionProgress};
 pub use quit::{Billing, QuitPrompt};
 pub use runs::{
-    HF_RESULTS, HfLookup, PluginRun, PluginView, RUN_LOG_LINES_KEPT, RunForm, RunLog, RunPhase,
-    TargetLost,
+    DriveProgress, HF_RESULTS, HfLookup, PluginRun, PluginView, RUN_LOG_LINES_KEPT, RunForm,
+    RunLog, RunPhase, TargetLost,
 };
 pub use sessions::{EndReason, Ended, StopPrompt, runtime_label};
 pub use tunnels::{FORWARD_START_PORT, ForwardForm, local_url};
@@ -120,6 +125,15 @@ impl<T> Load<T> {
     }
 }
 
+/// The setting a button elsewhere sent the user to Settings for, shown above the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsFocus {
+    /// The session limit.
+    Limit,
+    /// Where the CLI lives.
+    Host,
+}
+
 /// Everything the shell shows. See the crate docs for the pattern.
 pub struct AppState {
     route: Route,
@@ -159,15 +173,18 @@ pub struct AppState {
     /// The user's stop waits for a runtime listing before asking for a star or feedback
     /// (`feedback`).
     feedback_waits_for_listing: bool,
-    settings_focus: bool,
+    settings_focus: Option<SettingsFocus>,
     update: updates::UpdateCheck,
     /// Whether this copy can replace itself (`None` until the backend has said).
     self_update: Option<SelfUpdate>,
     /// An update put in place, waiting to restart into it.
     installed: Option<Installed>,
-    /// When an update check was last tried, answered or not. Kept out of the settings file, so
-    /// a failed check is retried at the next start instead of waiting out the day.
+    /// When an update check was last tried in this run, answered or not.
     update_attempted_at: Option<u64>,
+    /// When an update check last got an answer in this run. Not saved, so every start checks.
+    update_answered_at: Option<u64>,
+    /// What `colab-playground ctl` started or stopped, and how it went.
+    operations: operations::Operations,
 }
 
 /// A dialog other than the account ones (those are [`AccountDialog`]).
@@ -296,11 +313,13 @@ impl AppState {
                 quit: quit::QuitState::default(),
                 stop_all_pending: false,
                 feedback_waits_for_listing: false,
-                settings_focus: false,
+                settings_focus: None,
                 update: updates::UpdateCheck::default(),
                 self_update: None,
                 installed: None,
                 update_attempted_at: None,
+                update_answered_at: None,
+                operations: operations::Operations::default(),
             };
             state.font_fallbacks = platform::font_fallbacks(language, &state.cjk_fonts);
             state.apply_mode(true, cx);
@@ -420,14 +439,17 @@ impl AppState {
             log::info!("app: route {:?} -> {route:?}", self.route);
             self.route = route;
             if route != Route::Settings {
-                self.settings_focus = false;
+                self.settings_focus = None;
+            }
+            if route == Route::Plugins {
+                self.refresh_plugins(cx);
             }
             cx.notify();
         }
     }
 
-    /// Whether Settings opens with the session limit called out at the top.
-    pub fn settings_focus(&self) -> bool {
+    /// What Settings shows first, when a button elsewhere sent the user there.
+    pub fn settings_focus(&self) -> Option<SettingsFocus> {
         self.settings_focus
     }
 
@@ -545,8 +567,9 @@ impl AppState {
         }
     }
 
-    /// Writes the settings on the background executor. Saves run one after another, so the
-    /// file always ends with the latest settings; a failure shows a toast.
+    /// Writes the settings on the background executor. Saves run one after another, in the
+    /// order they were made, so an older value never lands after a newer one; a failure shows
+    /// a toast.
     pub(crate) fn persist_settings(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
         let settings = self.settings.clone();

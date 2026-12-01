@@ -24,7 +24,8 @@ on:
         type: string
         required: false
         default: ""
-  # Dry run on pull requests that touch the release setup or the icons it packages.
+  # Dry run on pull requests that touch the release setup, or the icons and the launcher entry it
+  # packages.
   pull_request:
     paths:
       - .github/workflows/package.yml
@@ -32,6 +33,7 @@ on:
       - release-please-config.json
       - .release-please-manifest.json
       - assets/icon/**
+      - assets/linux/**
 
 permissions:
   contents: read
@@ -86,8 +88,9 @@ jobs:
         with:
           toolchain: "1.98"
           targets: ${{ matrix.target }}
+      # desktop-file-utils: desktop-file-validate, for the launcher entry in the Linux archive.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-dev libfontconfig-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-dev libfontconfig-dev desktop-file-utils
 
       - name: Version and file name
         run: |
@@ -112,7 +115,9 @@ jobs:
           # Marks the binary as a release download, the only kind that replaces itself with a
           # newer release (crates/core/src/updater/layout.rs).
           COLAB_PLAYGROUND_RELEASE_BUILD: "1"
-        run: cargo build --release --locked -p colab-playground --target "$BUILD_TARGET"
+        # Without the default `mock` feature: a download has no demo data and runs only the real
+        # backend. With the marker above, a build that keeps the mock does not compile.
+        run: cargo build --release --locked -p colab-playground --no-default-features --target "$BUILD_TARGET"
 
       - name: Package (Windows, bare exe)
         if: runner.os == 'Windows'
@@ -136,6 +141,22 @@ jobs:
           # The shared libraries users need (docs/USAGE.md names the notable ones).
           readelf -d "$stage/colab-playground" | grep NEEDED
           install -m 644 LICENSE README.md "$stage/"
+          # The launcher entry and the icon, laid out as under ~/.local/share, where the commands
+          # in docs/USAGE.md copy them. The icon in every size export.py renders up to 512: the
+          # hicolor theme has no larger folder. A release tagged before the entry existed has none:
+          # rebuilt by hand, it keeps the archive it shipped with. Any later tree has the entry,
+          # or a unit test fails.
+          if [ -f assets/linux/colab-playground.desktop ]; then
+            install -D -m 644 assets/linux/colab-playground.desktop \
+              "$stage/share/applications/colab-playground.desktop"
+            desktop-file-validate "$stage/share/applications/colab-playground.desktop"
+            for size in 16 24 32 48 64 128 256 512; do
+              install -D -m 644 "assets/icon/png/icon-$size.png" \
+                "$stage/share/icons/hicolor/${size}x$size/apps/colab-playground.png"
+            done
+          else
+            echo "::notice::This release predates the launcher entry, so its archive has no share folder, as it shipped."
+          fi
           tar -C "$RUNNER_TEMP" --owner=0 --group=0 --numeric-owner -czf "dist/$BASE.tar.gz" "$BASE"
           # A browser download drops the executable bit; the archive must carry it. The listing is
           # read once into a variable: grep -q stops at its first match, which would break a pipe

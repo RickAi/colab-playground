@@ -11,6 +11,7 @@ use colab_playground_core::{
     Error, ErrorKind,
     accounts::AccountId,
     backend::{Backend, PluginRunEvent, PluginRunOutcome, PluginRunSpec, RunTarget, Runtime},
+    drive::DriveStep,
     hf::HfModel,
     plugins::{InputKind, InputValue, PluginInfo},
     provision::ProvisionSpec,
@@ -20,7 +21,9 @@ use colab_playground_core::{
 };
 use gpui::{App, AppContext, Context};
 
-use super::{AppState, InputSlot, Load, Op, ProvisionProgress, ops::key_of};
+use super::{
+    AppState, InputSlot, Load, Op, Overlay, ProvisionProgress, ops::key_of, quit::QuitState,
+};
 use crate::{
     i18n::{keys, tr_args},
     route::Route,
@@ -71,6 +74,9 @@ pub struct RunForm {
     pub target_lost: Option<TargetLost>,
     /// Stop a session provisioned for this run when the run fails.
     pub stop_on_failure: bool,
+    /// Connect the user's Google Drive for this run (a plugin that asks for it; off until the
+    /// user turns it on).
+    pub drive: bool,
     pub hf: HfLookup,
     pub error: Option<Error>,
 }
@@ -97,6 +103,18 @@ pub struct PluginRun {
     pub status: Option<RunStatus>,
     pub log: RunLog,
     pub phase: RunPhase,
+    /// Connecting the user's Google Drive, for a run that asked for it.
+    pub drive: Option<DriveProgress>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DriveProgress {
+    /// Never [`DriveStep::Missed`], which only sets `missed`.
+    pub step: DriveStep,
+    /// Colab did not get the consent the last time, so it is asked for again.
+    pub missed: bool,
+    /// The user said they allowed access, and the run has not answered yet.
+    pub confirming: bool,
 }
 
 /// Lines of a run's log the app keeps, the newest ones. The log view builds every line it has
@@ -208,6 +226,7 @@ impl AppState {
             existing_account: None,
             target_lost: None,
             stop_on_failure: template.stop_on_failure,
+            drive: false,
             hf: HfLookup::default(),
             error: None,
         });
@@ -447,6 +466,7 @@ impl AppState {
             inputs,
             target,
             stop_on_failure: form.stop_on_failure,
+            drive: form.drive && AppState::wants_drive(&info),
         };
         self.plugin_run = Some(PluginRun {
             plugin: form.plugin.clone(),
@@ -457,6 +477,7 @@ impl AppState {
             status: None,
             log: RunLog::default(),
             phase: RunPhase::Running,
+            drive: None,
         });
         self.plugin_view = PluginView::Run;
         self.run_backend_streaming(
@@ -468,13 +489,93 @@ impl AppState {
                 cx.notify();
             },
             |state, result, cx| {
-                state.finish_run(result, cx);
+                state.finish_run(result, false, cx);
                 state.continue_stop_all(cx);
                 cx.notify();
             },
         );
         cx.notify();
         true
+    }
+
+    /// After a listing: when no run has been shown since the app started, the latest run it
+    /// started on a runtime of the active account before it was closed is followed again, so
+    /// that its view (stages, log, endpoints) comes back as if the app had stayed open.
+    pub(crate) fn reattach_run(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_run.is_some()
+            || self.quit != QuitState::Ask
+            || self.stop_all_pending
+            || matches!(self.overlay, Some(Overlay::Quit(_)))
+            || self.ops.any_of(|op| {
+                matches!(
+                    op,
+                    Op::PluginRun | Op::Login | Op::Switch | Op::UpdateInstall | Op::UpdateRestart
+                )
+            })
+        {
+            return;
+        }
+        let Some(view) = self.runtimes().ready() else {
+            return;
+        };
+        let Some((target, record)) = view
+            .runtimes
+            .iter()
+            .filter(|runtime| runtime.on_active_account)
+            .filter_map(|runtime| {
+                let record = runtime.tracked.as_ref()?.run.as_ref()?;
+                Some((runtime.id.clone(), record.clone()))
+            })
+            .max_by_key(|(_, record)| record.started_at)
+        else {
+            return;
+        };
+        if self.ops.is_running(Op::Stop(key_of(&target))) {
+            return;
+        }
+        let session = target.name.clone().unwrap_or_default();
+        log::info!(
+            "plugins: following run {} on {session} again",
+            record.run_id
+        );
+        let name = self
+            .plugin(&record.plugin)
+            .map(|info| self.plugin_name(info))
+            .unwrap_or_else(|| record.plugin.clone());
+        self.plugin_run = Some(PluginRun {
+            plugin: record.plugin,
+            provisions: record.provisioned,
+            provision: ProvisionProgress::default(),
+            session: target.name.clone(),
+            account: Some(target.account.clone()),
+            status: None,
+            log: RunLog::default(),
+            phase: RunPhase::Running,
+            // A Google Drive the run was given was connected before it started.
+            drive: None,
+        });
+        self.toast_done(
+            tr_args(
+                cx,
+                keys::RUN_REATTACHED_TOAST,
+                &[("name", &name), ("session", &session)],
+            ),
+            cx,
+        );
+        self.run_backend_streaming(
+            Op::PluginRun,
+            cx,
+            move |backend, events, cancel| backend.reattach_run(&target, events, cancel),
+            |state, event, cx| {
+                state.apply_run_event(event, cx);
+                cx.notify();
+            },
+            |state, result, cx| {
+                state.finish_run(result, true, cx);
+                state.continue_stop_all(cx);
+                cx.notify();
+            },
+        );
     }
 
     pub fn apply_run_event(&mut self, event: PluginRunEvent, cx: &App) {
@@ -484,6 +585,29 @@ impl AppState {
         };
         match event {
             PluginRunEvent::Provision(event) => run.provision.push(event, at),
+            PluginRunEvent::Drive {
+                account,
+                session,
+                step,
+            } => {
+                run.account = Some(account);
+                run.session = Some(session);
+                let drive = run.drive.get_or_insert(DriveProgress {
+                    step: DriveStep::Connecting,
+                    missed: false,
+                    confirming: false,
+                });
+                drive.confirming = false;
+                match step {
+                    DriveStep::Missed => drive.missed = true,
+                    step => {
+                        if matches!(step, DriveStep::Connected { .. }) {
+                            drive.missed = false;
+                        }
+                        drive.step = step;
+                    }
+                }
+            }
             PluginRunEvent::Launched { session, .. } => run.session = Some(session),
             PluginRunEvent::Status(status) => run.status = Some(status),
             PluginRunEvent::Log { lines } => run.log.extend(lines),
@@ -491,12 +615,19 @@ impl AppState {
                 run.log
                     .extend([tr_args(cx, keys::RUN_LOG_SKIPPED, &[("path", &path)]).into()])
             }
+            PluginRunEvent::LogWithheld { path } => {
+                run.log
+                    .extend([tr_args(cx, keys::RUN_LOG_WITHHELD, &[("path", &path)]).into()])
+            }
         }
     }
 
+    /// `reattached`: the run was started before the app was last closed. Its readiness is not
+    /// counted, as the app cannot tell whether the copy that started it counted it already.
     fn finish_run(
         &mut self,
         result: colab_playground_core::Result<PluginRunOutcome>,
+        reattached: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(run) = &mut self.plugin_run else {
@@ -537,12 +668,46 @@ impl AppState {
                 .map(|info| self.plugin_name(info))
                 .unwrap_or(plugin);
             self.toast_done(tr_args(cx, keys::RUN_READY_TOAST, &[("name", &name)]), cx);
-            self.count_ready(cx);
+            if !reattached {
+                self.count_ready(cx);
+            }
         }
         for spec in forwards {
             self.open_tunnel(spec, false, cx);
         }
         self.after_runtime_change(cx);
+    }
+
+    /// The user says they allowed access on the Google Drive consent page the run showed.
+    pub fn confirm_drive_access(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.plugin_run else {
+            return;
+        };
+        let (Some(account), Some(session)) = (run.account.clone(), run.session.clone()) else {
+            return;
+        };
+        let Some(drive) = run
+            .drive
+            .as_mut()
+            .filter(|d| matches!(d.step, DriveStep::Consent { .. }) && !d.confirming)
+        else {
+            return;
+        };
+        drive.confirming = true;
+        self.run_latest(
+            cx,
+            move |backend, _| backend.confirm_drive_access(&account, &session),
+            |state, result, cx| {
+                if let Err(error) = result {
+                    if let Some(drive) = state.plugin_run.as_mut().and_then(|r| r.drive.as_mut()) {
+                        drive.confirming = false;
+                    }
+                    state.toast_error(&error, cx);
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
     }
 
     /// Asks the run to stop; a session it provisioned is stopped too.

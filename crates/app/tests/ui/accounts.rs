@@ -145,6 +145,38 @@ fn closing_the_dialog_rolls_back_and_changes_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_click_outside_does_not_throw_a_started_sign_in_away(cx: &mut TestAppContext) {
+    let mut app = TestApp::with(cx, Options::scenario(MockScenario::single()));
+    on_accounts(&mut app);
+    app.click(ADD_SELECTOR);
+    app.click_outside_dialog();
+    assert!(
+        dialog(&mut app).is_none(),
+        "before it starts, a click outside closes the dialog"
+    );
+
+    let url = start_adding(&mut app);
+    // As on coming back from the browser.
+    app.click_outside_dialog();
+    assert_eq!(
+        add_phase(&mut app),
+        Some(AddPhase::Code { url }),
+        "still waiting for the code"
+    );
+    // Drawn while the code is sent: a headless backend call runs to its end only at the next
+    // settle, which comes after the click has been handled.
+    app.update_and_draw(|state, cx| state.submit_code("4/0AbCdEf".into(), cx));
+    assert!(matches!(
+        add_phase(&mut app),
+        Some(AddPhase::Submitting { .. })
+    ));
+    app.click_outside_dialog();
+    assert!(dialog(&mut app).is_none(), "signed in");
+    assert_eq!(emails(&mut app).len(), 2);
+    assert_eq!(active_email(&mut app).as_deref(), Some("user2@example.com"));
+}
+
+#[gpui::test]
 fn switching_shows_what_keeps_running_then_switches(cx: &mut TestAppContext) {
     let mut app = TestApp::new(cx);
     on_accounts(&mut app);

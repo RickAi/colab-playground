@@ -102,6 +102,8 @@ pub struct TestApp<'a> {
     pub clock: ManualClock,
     /// Cancels a backend call at one of its later waits (see [`CancelSwitch`]).
     pub cancel_switch: CancelSwitch,
+    /// Acts while a backend call waits (see [`WaitHook`]).
+    pub wait_hook: WaitHook,
     config: Option<TempDir>,
     config_dir: Option<PathBuf>,
 }
@@ -127,6 +129,7 @@ impl<'a> TestApp<'a> {
             mock: started.mock,
             clock: started.clock,
             cancel_switch: started.cancel_switch,
+            wait_hook: started.wait_hook,
             config: started.config,
             config_dir: started.config_dir,
         };
@@ -198,6 +201,18 @@ impl<'a> TestApp<'a> {
             .bounds(selector)
             .unwrap_or_else(|| panic!("no element with selector {selector:?} was drawn"));
         click_at(self.cx, bounds.center());
+    }
+
+    /// A left click on the scrim of the open dialog, halfway between the window's left edge and
+    /// the dialog, then settles. Dialogs are centred; the title strip and toasts, drawn over the
+    /// scrim, keep to the top and the corners.
+    pub fn click_outside_dialog(&mut self) {
+        let at = self.cx.update(|window, cx| {
+            let viewport = window.viewport_size();
+            let dialog = cx.theme().dialog_width().to_pixels(window.rem_size());
+            point((viewport.width - dialog) / 4.0, viewport.height / 2.0)
+        });
+        click_at(self.cx, at);
     }
 
     /// Scrolls the page (mouse wheel over the page area) until the element carrying `selector`
@@ -356,6 +371,7 @@ struct Started {
     mock: MockBackend,
     clock: ManualClock,
     cancel_switch: CancelSwitch,
+    wait_hook: WaitHook,
     config: Option<TempDir>,
     config_dir: Option<PathBuf>,
 }
@@ -379,9 +395,11 @@ fn start(cx: &mut TestAppContext, options: Options) -> Started {
     let (mut mock_config, clock) = MockConfig::headless(options.scenario);
     mock_config.step_delay = Duration::ZERO;
     let cancel_switch = CancelSwitch::default();
+    let wait_hook = WaitHook::default();
     mock_config.clock = Arc::new(SwitchedClock {
         inner: clock.clone(),
         switch: cancel_switch.clone(),
+        hook: wait_hook.clone(),
     });
     mock_config.failures = options.failures;
     let mock = MockBackend::new(mock_config);
@@ -401,6 +419,7 @@ fn start(cx: &mut TestAppContext, options: Options) -> Started {
         mock,
         clock,
         cancel_switch,
+        wait_hook,
         config,
         config_dir,
     }
@@ -471,9 +490,25 @@ impl CancelSwitch {
     }
 }
 
+/// Runs a step at each wait on the mock's clock, until the step says it is done, as a person who
+/// acts while a backend call waits on them (such as allowing access to Google Drive). Headless
+/// calls run to completion in one go, so a click cannot land in the middle of one.
+#[derive(Clone, Default)]
+pub struct WaitHook(Arc<std::sync::Mutex<Option<WaitStep>>>);
+
+type WaitStep = Box<dyn FnMut() -> bool + Send>;
+
+impl WaitHook {
+    /// `step` runs at every wait from now until it returns true.
+    pub fn set(&self, step: impl FnMut() -> bool + Send + 'static) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(step));
+    }
+}
+
 struct SwitchedClock {
     inner: ManualClock,
     switch: CancelSwitch,
+    hook: WaitHook,
 }
 
 impl colab_playground_core::clock::Clock for SwitchedClock {
@@ -487,6 +522,12 @@ impl colab_playground_core::clock::Clock for SwitchedClock {
         cancel: &colab_playground_core::CancelToken,
     ) -> colab_playground_core::Result<()> {
         use std::sync::atomic::Ordering;
+        {
+            let mut hook = self.hook.0.lock().unwrap_or_else(|e| e.into_inner());
+            if hook.as_mut().is_some_and(|step| step()) {
+                *hook = None;
+            }
+        }
         let left = self.switch.0.load(Ordering::SeqCst);
         if left > 0 {
             self.switch.0.store(left - 1, Ordering::SeqCst);

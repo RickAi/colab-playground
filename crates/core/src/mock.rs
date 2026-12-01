@@ -14,7 +14,7 @@
 //! [`MockFailures`] injects each failure the UI must handle.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -23,25 +23,35 @@ use crate::backend::*;
 use crate::cli::StopOutcome;
 use crate::clock::{CancelToken, Clock, ManualClock, SystemClock};
 use crate::defaults::Defaults;
+use crate::drive::{self, DriveStep};
 use crate::error::{Error, ErrorKind, Result};
 use crate::guard::{Decision, GuardPolicy, SpendMeter, evaluate};
 use crate::hf::HfModel;
 use crate::host::{Host, Line, ProbeReport, Stream};
+use crate::outside::CliSession;
 use crate::plugins::{
-    PluginInfo, PluginOrigin, PluginPreview, PluginStore, discard_preview, resolve_endpoints,
-    resolve_inputs,
+    Capability, InputValue, LoadedPlugin, Manifest, PluginFailure, PluginInfo, PluginList,
+    PluginOrigin, PluginPreview, PluginStore, discard_preview, resolve_endpoints, resolve_inputs,
 };
 use crate::provision::{
     self, Hardware, ProvisionEvent, ProvisionOps, ProvisionOutcome, ProvisionSpec,
 };
 use crate::quant::{FitInput, GgufFile, GgufListing, fit_auto, group};
 use crate::sessions::{
-    Accelerator, HardwareRate, Ledger, ServerSession, StopReason, TrackedSession, WatchdogInfo,
+    Accelerator, HardwareRate, Ledger, RunRecord, ServerSession, StopReason, TrackedSession,
+    WatchdogInfo,
 };
 use crate::tunnel::{TunnelEvent, TunnelId, TunnelInfo, TunnelSpec, TunnelState};
 use crate::updater::{Installed, SelfUpdate, Unsupported, UpdateProgress};
 use crate::usage::{AccountUsage, RateReading, Usage, poll_due};
 use crate::vm::{RunState, RunStatus};
+
+// A release download runs only the real backend. The workflow marks a download and leaves out
+// this module with two separate switches; this keeps them from drifting apart.
+const _: () = assert!(
+    crate::updater::layout::RELEASE_BUILD.is_none(),
+    "a release download is built without demo data: pass --no-default-features"
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MockLoginFailure {
@@ -55,6 +65,8 @@ pub struct MockFailures {
     /// `colab` is not installed (until `install_cli` succeeds).
     pub cli_missing: bool,
     pub install_fails: bool,
+    /// The install succeeds but puts `colab` in a folder outside `PATH`, so it stays missing.
+    pub install_off_path: bool,
     pub keyring_unavailable: bool,
     pub login: Option<MockLoginFailure>,
     /// Accelerators the accounts are not entitled to.
@@ -70,6 +82,8 @@ pub struct MockFailures {
     pub ssh_busy_attempts: u32,
     /// A plugin run fails at this stage id.
     pub plugin_fail_stage: Option<String>,
+    /// Code run on a runtime prints a traceback and exits with code 1 when it ends.
+    pub code_fails: bool,
     /// Usage fetches fail (snapshots turn stale).
     pub usage_fetch_fails: bool,
     /// The CLI's credential slot holds a signed-in Google account that is not
@@ -108,10 +122,16 @@ pub struct MockFailures {
     pub update_relaunch_fails: bool,
     /// `switch_impact` cannot list the unmanaged runtimes either.
     pub runtimes_listing_fails: bool,
+    /// The plugins directory holds [`UNLOADABLE_PLUGIN`], a folder whose manifest is for a newer
+    /// `api` than this build. Applied at construction and whenever the switch changes.
+    pub plugin_unloadable: bool,
     /// Accounts (by email) whose runtimes cannot be listed: listings leave their runtimes out
     /// and report each account in `RuntimesView::errors`. Leaving such an account affects
     /// `switch_impact` as `runtimes_listing_fails` does.
     pub unlisted_accounts: Vec<String>,
+    /// Colab does not get the first consent a run connecting Google Drive asks for, so the run
+    /// asks again.
+    pub drive_consent_missed: bool,
 }
 
 impl Default for MockFailures {
@@ -119,6 +139,7 @@ impl Default for MockFailures {
         MockFailures {
             cli_missing: false,
             install_fails: false,
+            install_off_path: false,
             keyring_unavailable: false,
             login: None,
             not_entitled: vec![],
@@ -126,6 +147,7 @@ impl Default for MockFailures {
             a100_vram_sequence: vec![40_960, 81_920],
             ssh_busy_attempts: 0,
             plugin_fail_stage: None,
+            code_fails: false,
             usage_fetch_fails: false,
             unadopted_slot: false,
             interrupted_add: false,
@@ -139,7 +161,9 @@ impl Default for MockFailures {
             update_relaunch: false,
             update_relaunch_fails: false,
             runtimes_listing_fails: false,
+            plugin_unloadable: false,
             unlisted_accounts: vec![],
+            drive_consent_missed: false,
         }
     }
 }
@@ -160,11 +184,16 @@ pub struct MockAccount {
 pub struct MockRuntime {
     /// Index into [`MockScenario::accounts`].
     pub account: usize,
-    /// Local name (`None` = created in the browser, unmanaged).
+    /// Local name (`None` = created in the browser or with the Colab CLI, unmanaged).
     pub name: Option<String>,
+    /// Its name in the Colab CLI, for an unmanaged runtime a user started there.
+    pub cli_name: Option<String>,
     pub accelerator: Accelerator,
     /// Tracked by the app (ledger entry with the default guard policy).
     pub managed: bool,
+    /// A plugin (by id) the app started on it before this launch, with the run's endpoints on
+    /// their default ports (managed runtimes only).
+    pub run: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,26 +222,63 @@ impl MockScenario {
                 MockRuntime {
                     account: 0,
                     name: Some("a100-7f3a".into()),
+                    cli_name: None,
                     accelerator: Accelerator::A100,
                     managed: true,
+                    run: None,
                 },
                 MockRuntime {
                     account: 0,
                     name: Some("t4-91c2".into()),
+                    cli_name: None,
                     accelerator: Accelerator::T4,
                     managed: true,
+                    run: None,
                 },
                 MockRuntime {
                     account: 0,
                     name: None,
+                    cli_name: None,
                     accelerator: Accelerator::L4,
                     managed: false,
+                    run: None,
                 },
                 MockRuntime {
                     account: 1,
                     name: Some("cpu-0b5e".into()),
+                    cli_name: None,
                     accelerator: Accelerator::None,
                     managed: true,
+                    run: None,
+                },
+            ],
+        }
+    }
+
+    /// One account with two runtimes this app did not start: a T4 a user started with the
+    /// Colab CLI and an L4 opened in the browser.
+    pub fn outside() -> Self {
+        MockScenario {
+            accounts: vec![MockAccount {
+                email: "ada@example.com".into(),
+                balance_cu: 100.0,
+            }],
+            runtimes: vec![
+                MockRuntime {
+                    account: 0,
+                    name: None,
+                    cli_name: Some("finetune".into()),
+                    accelerator: Accelerator::T4,
+                    managed: false,
+                    run: None,
+                },
+                MockRuntime {
+                    account: 0,
+                    name: None,
+                    cli_name: None,
+                    accelerator: Accelerator::L4,
+                    managed: false,
+                    run: None,
                 },
             ],
         }
@@ -226,6 +292,21 @@ impl MockScenario {
             }],
             runtimes: vec![],
         }
+    }
+
+    /// One account with an A100 session the app started for a deployment of the bundled
+    /// plugin before it was last closed: the deployment is picked up again on start.
+    pub fn left_running() -> Self {
+        let mut scenario = Self::single();
+        scenario.runtimes.push(MockRuntime {
+            account: 0,
+            name: Some(LEFT_RUNNING_SESSION.into()),
+            cli_name: None,
+            accelerator: Accelerator::A100,
+            managed: true,
+            run: Some(LLAMA_CPP.into()),
+        });
+        scenario
     }
 
     /// No account yet (first run).
@@ -334,8 +415,11 @@ struct MRuntime {
     accelerator: Accelerator,
     high_mem: bool,
     vram_mib: Option<u32>,
+    region: String,
     /// Its VM watchdog is running (a cancelled one exits).
     watchdog_alive: bool,
+    /// Its record in the Colab CLI, for one a user started there.
+    cli_session: Option<CliSession>,
 }
 
 impl MRuntime {
@@ -377,12 +461,52 @@ struct World {
     login_live: bool,
     update_checks: u32,
     runtime_listings: u32,
+    plugin_listings: u32,
     update_installs: u32,
     update_relaunches: u32,
+    /// Code started on runtimes, by run id.
+    code_runs: BTreeMap<String, MCodeRun>,
 }
+
+/// How long code run on a mock runtime runs before it ends on its own.
+pub const MOCK_CODE_RUN: Duration = Duration::from_secs(20);
+
+/// Code run on a mock runtime ([`Backend::start_code`]).
+struct MCodeRun {
+    account: AccountId,
+    session: String,
+    started_at: SystemTime,
+    output: String,
+    /// Its exit code once it ended: `None` inside when it was stopped.
+    ended: Option<Option<i32>>,
+}
+
+/// The session of [`MockScenario::left_running`].
+pub const LEFT_RUNNING_SESSION: &str = "a100-3f9c";
 
 /// Email of the credential `MockFailures::unadopted_slot` puts in the slot.
 pub const MOCK_UNADOPTED_EMAIL: &str = "pat@example.com";
+
+/// The folder [`MockFailures::plugin_unloadable`] puts in the plugins directory.
+pub const UNLOADABLE_PLUGIN: &str = "image-studio";
+
+/// The consent page a simulated Google Drive connection asks the user to open.
+pub const MOCK_DRIVE_CONSENT_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo.apps.googleusercontent.com&scope=drive";
+
+/// Where a simulated Google Drive connection puts the user's files.
+pub const MOCK_DRIVE_FOLDER: &str = "/content/drive/MyDrive";
+
+/// How often a simulated Drive connection looks whether the user allowed access.
+const CONSENT_POLL: Duration = Duration::from_millis(250);
+
+fn unloadable_plugin() -> PluginFailure {
+    let error = Manifest::parse("api = 2\n").expect_err("api 2 is newer than this build");
+    PluginFailure {
+        folder: UNLOADABLE_PLUGIN.to_owned(),
+        path: PathBuf::from(UNLOADABLE_PLUGIN),
+        error,
+    }
+}
 
 impl World {
     /// Applies switches that model state (rather than being read on use)
@@ -406,6 +530,11 @@ impl World {
             let previous = self.active.take();
             self.pending_add = Some(previous);
             self.tunnels.clear();
+        }
+        if new.plugin_unloadable && !old.plugin_unloadable {
+            self.plugins.add_failure(unloadable_plugin());
+        } else if !new.plugin_unloadable && old.plugin_unloadable {
+            let _ = self.plugins.remove_failed(UNLOADABLE_PLUGIN);
         }
     }
 
@@ -532,6 +661,13 @@ impl World {
         format!("m-mock-{:04x}", self.next_id * 7919 % 65536)
     }
 
+    /// Where the runtime of the latest endpoint runs: the demo cycles through a few regions.
+    fn region(&self) -> String {
+        const REGIONS: [&str; 4] = ["us-west1", "europe-west4", "asia-east1", "us-central1"];
+        let i = self.next_id.saturating_sub(1) as usize % REGIONS.len();
+        REGIONS[i].to_owned()
+    }
+
     fn email(&self, id: &AccountId) -> Option<String> {
         self.accounts
             .iter()
@@ -581,8 +717,7 @@ impl World {
         let entry = self.usage.entry(id.clone()).or_default();
         match (fails, reading) {
             (false, Some(u)) => {
-                entry.record_success(u, now, &live);
-                entry.ownership_verified = live.is_empty() || verified;
+                entry.record_success(u, now, &live, verified);
                 if verified && let Some(name) = u.sole_session(&live) {
                     let reading = RateReading {
                         cu_per_hour: u.rate_cu_per_hour,
@@ -642,6 +777,8 @@ impl World {
 pub struct MockBackend {
     cfg: Arc<MockConfig>,
     world: Arc<Mutex<World>>,
+    /// Runs connecting Google Drive that wait for the user's consent.
+    drive_consents: Arc<drive::Consents>,
 }
 
 impl std::fmt::Debug for MockBackend {
@@ -689,8 +826,10 @@ impl MockBackend {
             login_live: false,
             update_checks: 0,
             runtime_listings: 0,
+            plugin_listings: 0,
             update_installs: 0,
             update_relaunches: 0,
+            code_runs: BTreeMap::new(),
         };
         let off = MockFailures {
             cli_missing: cfg.failures.cli_missing,
@@ -720,9 +859,26 @@ impl MockBackend {
                 accelerator: r.accelerator,
                 high_mem: false,
                 vram_mib: mock_vram(r.accelerator),
+                region: world.region(),
                 watchdog_alive: watchdog.is_some(),
+                cli_session: r.cli_name.clone().map(|name| CliSession {
+                    name,
+                    created_at: Some(started),
+                }),
             });
             if let (true, Some(name)) = (r.managed, &r.name) {
+                let run = r.run.as_ref().and_then(|id| {
+                    let plugin = world.plugins.get(id)?;
+                    Some(RunRecord {
+                        plugin: id.clone(),
+                        run_id: format!("{id}-{}", &crate::accounts::nonce()[..8]),
+                        started_at: started,
+                        endpoints: default_endpoints(&plugin.manifest),
+                        provisioned: true,
+                        stop_on_failure: true,
+                        secrets: false,
+                    })
+                });
                 let _ = world.ledger.upsert(TrackedSession {
                     name: name.clone(),
                     account: account.clone(),
@@ -736,12 +892,15 @@ impl MockBackend {
                     spend: SpendMeter::new(started),
                     stopped: None,
                     measured_rate: None,
+                    drive_connected_at: None,
+                    run,
                 });
             }
         }
         MockBackend {
             cfg: Arc::new(cfg),
             world: Arc::new(Mutex::new(world)),
+            drive_consents: Arc::default(),
         }
     }
 
@@ -753,6 +912,11 @@ impl MockBackend {
     /// How many times the runtimes were listed for the app (`Backend::runtimes`).
     pub fn runtime_listings(&self) -> u32 {
         self.w().runtime_listings
+    }
+
+    /// How many times the plugins were listed for the app (`Backend::plugins`).
+    pub fn plugin_listings(&self) -> u32 {
+        self.w().plugin_listings
     }
 
     /// How many simulated updates completed (nothing is ever downloaded or replaced).
@@ -782,6 +946,7 @@ impl MockBackend {
         let mut w = self.w();
         w.settle(now);
         let endpoint = w.endpoint();
+        let region = w.region();
         w.runtimes.push(MRuntime {
             account: account.clone(),
             endpoint: endpoint.clone(),
@@ -789,7 +954,9 @@ impl MockBackend {
             accelerator,
             high_mem: false,
             vram_mib: mock_vram(accelerator),
+            region,
             watchdog_alive: false,
+            cli_session: None,
         });
         endpoint
     }
@@ -804,6 +971,71 @@ impl MockBackend {
 
     fn step(&self, cancel: &CancelToken) -> Result<()> {
         self.cfg.clock.sleep(self.cfg.step_delay, cancel)
+    }
+
+    /// Simulates connecting the user's Google Drive: the consent page, waiting for the user to
+    /// say they allowed access ([`Backend::confirm_drive_access`]), and the folder.
+    fn connect_drive(
+        &self,
+        account: &AccountId,
+        session: &str,
+        events: &Events<PluginRunEvent>,
+        cancel: &CancelToken,
+    ) -> Result<String> {
+        let step = |step| {
+            let _ = events.send(PluginRunEvent::Drive {
+                account: account.clone(),
+                session: session.to_owned(),
+                step,
+            });
+        };
+        let record = || {
+            let now = self.now_();
+            let _ = self.w().ledger.update(account, session, |e| {
+                e.drive_connected_at.get_or_insert(now);
+            });
+        };
+        step(DriveStep::Connecting);
+        self.step(cancel)?;
+        let connected = self
+            .w()
+            .ledger
+            .live(account, session)
+            .is_some_and(|e| e.drive_connected_at.is_some());
+        if !connected {
+            let mut miss = self.w().failures.drive_consent_missed;
+            loop {
+                let waiting = self.drive_consents.wait(account, session);
+                step(DriveStep::Consent {
+                    url: MOCK_DRIVE_CONSENT_URL.into(),
+                });
+                let asked = self.now_();
+                while !waiting.confirmed() {
+                    if self.now_().duration_since(asked).unwrap_or_default() > drive::CONSENT_WAIT {
+                        return Err(drive::not_connected(
+                            "nobody said access was allowed in time",
+                        ));
+                    }
+                    self.cfg.clock.sleep(CONSENT_POLL, cancel)?;
+                }
+                drop(waiting);
+                step(DriveStep::Connecting);
+                if !miss {
+                    // Colab has the consent: the runtime keeps it even if the run ends here.
+                    record();
+                    self.step(cancel)?;
+                    break;
+                }
+                self.step(cancel)?;
+                miss = false;
+                step(DriveStep::Missed);
+            }
+        }
+        record();
+        step(DriveStep::Connected {
+            folder: MOCK_DRIVE_FOLDER.into(),
+        });
+        Ok(MOCK_DRIVE_FOLDER.into())
     }
 
     fn ready(&self) -> Result<()> {
@@ -954,6 +1186,7 @@ impl ProvisionOps for MockOps<'_> {
             mock_vram(accelerator)
         };
         let endpoint = w.endpoint();
+        let region = w.region();
         w.runtimes.push(MRuntime {
             account: self.account.clone(),
             endpoint,
@@ -961,7 +1194,9 @@ impl ProvisionOps for MockOps<'_> {
             accelerator,
             high_mem,
             vram_mib: vram,
+            region,
             watchdog_alive: false,
+            cli_session: None,
         });
         Ok(())
     }
@@ -1101,6 +1336,9 @@ fn catalog() -> Vec<(&'static str, f64)> {
     ]
 }
 
+/// The bundled plugin whose worker's outputs a simulated run reports.
+const LLAMA_CPP: &str = "llama-cpp";
+
 fn mock_listing(repo: &str) -> GgufListing {
     let params = catalog()
         .into_iter()
@@ -1135,7 +1373,7 @@ impl MockBackend {
     fn move_auto_stop(
         &self,
         target: &RuntimeRef,
-        runtime_from_time_left: impl FnOnce(Duration) -> Duration,
+        runtime_from_time_left: impl FnOnce(Duration) -> Result<Duration>,
         cancel: &CancelToken,
     ) -> Result<Extension> {
         self.require_active(&target.account)?;
@@ -1161,7 +1399,8 @@ impl MockBackend {
         let time_left = stop_at
             .and_then(|at| at.duration_since(self.now_()).ok())
             .unwrap_or_default();
-        let runtime = runtime_from_time_left(time_left);
+        // Before the watchdog or the ledger is touched: a refusal leaves both as they were.
+        let runtime = runtime_from_time_left(time_left)?;
         let info = if alive {
             WatchdogInfo {
                 deadline: Some(self.now_() + runtime),
@@ -1193,6 +1432,7 @@ impl MockBackend {
         Ok(Extension {
             runtime,
             watchdog: info,
+            set_at: now,
         })
     }
 }
@@ -1280,6 +1520,13 @@ impl Backend for MockBackend {
             stream: Stream::Stdout,
             text: "Installed 1 executable: colab".into(),
         });
+        if self.w().failures.install_off_path {
+            let _ = log.send(Line {
+                stream: Stream::Stderr,
+                text: "warning: `/home/demo/tools/bin` is not on your PATH.".into(),
+            });
+            return Ok(());
+        }
         let mut w = self.w();
         w.cli_installed = true;
         w.failures.cli_missing = false;
@@ -1494,10 +1741,13 @@ impl Backend for MockBackend {
                 accelerator: Some(r.accelerator),
                 hardware: r.hardware(),
                 high_mem: r.high_mem,
+                region: Some(r.region.clone()),
                 managed: tracked.is_some(),
                 estimated_rate_cu_per_hour: rate.filter(|_| tracked.is_some()),
                 estimated_spend_cu: tracked.as_ref().and_then(|t| t.spend.spend()),
                 auto_stop_at: tracked.as_ref().and_then(|t| t.auto_stop_at()),
+                // As the real backend: looked up only for runtimes this app did not start.
+                cli_session: tracked.is_none().then(|| r.cli_session.clone()).flatten(),
                 tunnels: w
                     .tunnels
                     .values()
@@ -1563,6 +1813,8 @@ impl Backend for MockBackend {
             watchdog: outcome.watchdog.clone(),
             stopped: None,
             measured_rate: None,
+            drive_connected_at: None,
+            run: None,
         })?;
         Ok(outcome)
     }
@@ -1584,7 +1836,16 @@ impl Backend for MockBackend {
         by: Duration,
         cancel: &CancelToken,
     ) -> Result<Extension> {
-        self.move_auto_stop(target, |left| left + by, cancel)
+        self.move_auto_stop(target, |left| Ok(left + by), cancel)
+    }
+
+    fn extend_session_if_due(
+        &self,
+        target: &RuntimeRef,
+        by: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Extension> {
+        self.move_auto_stop(target, |left| extend_if_due(left, by), cancel)
     }
 
     fn set_auto_stop(
@@ -1592,9 +1853,17 @@ impl Backend for MockBackend {
         target: &RuntimeRef,
         runtime: Duration,
         cancel: &CancelToken,
-    ) -> Result<WatchdogInfo> {
-        self.move_auto_stop(target, |_| runtime, cancel)
-            .map(|set| set.watchdog)
+    ) -> Result<Extension> {
+        self.move_auto_stop(target, |_| Ok(runtime), cancel)
+    }
+
+    fn set_auto_stop_if_none(
+        &self,
+        target: &RuntimeRef,
+        runtime: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Extension> {
+        self.move_auto_stop(target, |left| set_if_none(left, runtime), cancel)
     }
 
     fn cancel_auto_stop(&self, target: &RuntimeRef, cancel: &CancelToken) -> Result<()> {
@@ -1753,8 +2022,10 @@ impl Backend for MockBackend {
         self.w().tunnels.values().cloned().collect()
     }
 
-    fn plugins(&self) -> Vec<PluginInfo> {
-        self.w().plugins.list()
+    fn plugins(&self) -> Result<PluginList> {
+        let mut w = self.w();
+        w.plugin_listings += 1;
+        w.plugins.refresh()
     }
 
     fn plugin_run_template(&self, plugin: &str) -> Result<PluginRunSpec> {
@@ -1804,6 +2075,113 @@ impl Backend for MockBackend {
         self.w().plugins.remove(id)
     }
 
+    fn remove_failed_plugin(&self, folder: &str) -> Result<()> {
+        self.w().plugins.remove_failed(folder)
+    }
+
+    fn start_code(
+        &self,
+        target: &RuntimeRef,
+        language: CodeLanguage,
+        code: &str,
+        cancel: &CancelToken,
+    ) -> Result<CodeRun> {
+        self.require_active(&target.account)?;
+        let session = target
+            .name
+            .clone()
+            .ok_or_else(|| Error::invalid("name", "the session has no local name"))?;
+        if self.w().runtime(&target.account, &session).is_none() {
+            return Err(Error::new(ErrorKind::SessionGone).with("session", &session));
+        }
+        self.step(cancel)?;
+        let id = format!("code-{}", &crate::accounts::nonce()[..8]);
+        let language = match language {
+            CodeLanguage::Python => "Python",
+            CodeLanguage::Bash => "Bash",
+        };
+        let run = MCodeRun {
+            account: target.account.clone(),
+            session: session.clone(),
+            started_at: self.now_(),
+            output: format!(
+                "[mock] {} line(s) of {language} started on {session}\n",
+                code.lines().count()
+            ),
+            ended: None,
+        };
+        self.w().code_runs.insert(id.clone(), run);
+        Ok(CodeRun {
+            runtime: target.clone(),
+            session,
+            dir: crate::vm::code_dir(&id),
+            id,
+        })
+    }
+
+    fn poll_code(&self, run: &CodeRun, offset: u64, cancel: &CancelToken) -> Result<CodePoll> {
+        self.require_active(&run.runtime.account)?;
+        self.step(cancel)?;
+        let now = self.now_();
+        let mut w = self.w();
+        if w.runtime(&run.runtime.account, &run.session).is_none() {
+            return Err(Error::new(ErrorKind::SessionGone).with("session", &run.session));
+        }
+        let fails = w.failures.code_fails;
+        let code = w
+            .code_runs
+            .get_mut(&run.id)
+            .filter(|code| code.account == run.runtime.account && code.session == run.session)
+            .ok_or_else(|| {
+                Error::new(ErrorKind::CodeFailed).detail("its folder on the runtime is gone")
+            })?;
+        if code.ended.is_none() {
+            let ran = now.duration_since(code.started_at).unwrap_or_default();
+            if ran < MOCK_CODE_RUN {
+                code.output
+                    .push_str(&format!("[mock] running for {} s\n", ran.as_secs()));
+            } else if fails {
+                code.output.push_str(
+                    "Traceback (most recent call last):\n  File \"/content/code.py\", line 1, \
+                     in <module>\nRuntimeError: simulated failure\n",
+                );
+                code.ended = Some(Some(1));
+            } else {
+                code.output.push_str("[mock] done\n");
+                code.ended = Some(Some(0));
+            }
+        }
+        let size = code.output.len() as u64;
+        Ok(CodePoll {
+            output: code
+                .output
+                .get(offset.min(size) as usize..)
+                .unwrap_or_default()
+                .to_owned(),
+            offset: size,
+            size,
+            skipped: 0,
+            running: code.ended.is_none(),
+            exit_code: code.ended.flatten(),
+        })
+    }
+
+    fn stop_code(&self, run: &CodeRun, cancel: &CancelToken) -> Result<bool> {
+        self.require_active(&run.runtime.account)?;
+        self.step(cancel)?;
+        let mut w = self.w();
+        if w.runtime(&run.runtime.account, &run.session).is_none() {
+            return Err(Error::new(ErrorKind::SessionGone).with("session", &run.session));
+        }
+        Ok(match w.code_runs.get_mut(&run.id) {
+            Some(code) if code.ended.is_none() => {
+                code.ended = Some(None);
+                true
+            }
+            _ => false,
+        })
+    }
+
     fn run_plugin(
         &self,
         spec: PluginRunSpec,
@@ -1846,119 +2224,89 @@ impl Backend for MockBackend {
                 (r?.name, true)
             }
         };
-        let endpoint_of = |m: &MockBackend| {
-            m.w()
-                .runtime(&account, &session)
-                .map(|r| r.endpoint.clone())
-        };
-        let stop_it = |m: &MockBackend| {
-            if let Some(ep) = endpoint_of(m) {
-                let _ = m.stop_inner(
-                    &RuntimeRef {
-                        account: account.clone(),
-                        endpoint: ep,
-                        name: Some(session.clone()),
-                    },
-                    StopReason::Provision,
-                );
+        if spec.drive && plugin.manifest.needs.contains(&Capability::Drive) {
+            match self.connect_drive(&account, &session, &events, cancel) {
+                Ok(folder) => {
+                    let _ = events.send(PluginRunEvent::Log {
+                        lines: vec![format!("[mock] Google Drive: {folder}")],
+                    });
+                }
+                Err(e) => {
+                    if provisioned && (e.is(ErrorKind::Cancelled) || spec.stop_on_failure) {
+                        self.give_back(&account, &session);
+                    }
+                    return Err(e);
+                }
             }
+        }
+        let record = RunRecord {
+            plugin: plugin.manifest.id.clone(),
+            run_id: format!("{}-{}", plugin.manifest.id, &crate::accounts::nonce()[..8]),
+            started_at: self.now_(),
+            endpoints,
+            provisioned,
+            stop_on_failure: spec.stop_on_failure,
+            secrets: !resolved.secrets.is_empty(),
         };
-        let run_id = format!("{}-{}", plugin.manifest.id, &crate::accounts::nonce()[..8]);
+        self.w()
+            .ledger
+            .change(&account, &session, |e| e.run = Some(record.clone()));
         let _ = events.send(PluginRunEvent::Launched {
             session: session.clone(),
-            run_id: run_id.clone(),
+            run_id: record.run_id.clone(),
         });
-        let vram = self
-            .w()
-            .runtime(&account, &session)
-            .and_then(|r| r.vram_mib);
-        let fail_stage = self.w().failures.plugin_fail_stage.clone();
-        let stages: Vec<String> = plugin
-            .manifest
-            .stages
-            .iter()
-            .map(|s| s.id.clone())
-            .collect();
-        for (i, stage) in stages.iter().enumerate() {
-            if self.step(cancel).is_err() {
-                if provisioned {
-                    stop_it(self);
-                }
-                return Err(Error::cancelled());
-            }
-            let status = RunStatus {
-                state: RunState::Running,
-                stage: Some(stage.clone()),
-                progress: Some((i as f64 + 0.5) / stages.len() as f64),
-                message: Some(format!("simulated {stage}")),
-                outputs: Default::default(),
-            };
-            let _ = events.send(PluginRunEvent::Status(status));
-            let _ = events.send(PluginRunEvent::Log {
-                lines: vec![format!("[mock] {stage}: working")],
-            });
-            if fail_stage.as_deref() == Some(stage.as_str()) {
-                let failed = RunStatus {
-                    state: RunState::Failed,
-                    stage: Some(stage.clone()),
-                    progress: None,
-                    message: Some(format!("simulated failure in {stage}")),
-                    outputs: Default::default(),
-                };
-                let _ = events.send(PluginRunEvent::Status(failed));
-                if provisioned && spec.stop_on_failure {
-                    stop_it(self);
-                }
-                return Err(Error::new(ErrorKind::PluginRunFailed)
-                    .with("stage", stage)
-                    .with("message", format!("simulated failure in {stage}")));
-            }
+        let result = self.simulate_run(
+            &plugin,
+            &account,
+            &session,
+            &record,
+            Some(&resolved.values),
+            &events,
+            cancel,
+        );
+        self.end_run(&account, &session, &record, &result);
+        result
+    }
+
+    fn reattach_run(
+        &self,
+        target: &RuntimeRef,
+        events: Events<PluginRunEvent>,
+        cancel: &CancelToken,
+    ) -> Result<PluginRunOutcome> {
+        let account = self.active()?;
+        if target.account != account {
+            return Err(Error::new(ErrorKind::AccountNotActive).with("account", &target.account));
         }
-        let mut outputs = serde_json::Map::new();
-        if let Some(crate::plugins::InputValue::Text(repo)) = resolved.values.get("repo") {
-            let listing = mock_listing(repo);
-            let input = FitInput {
-                vram_mib: vram.unwrap_or(16_384),
-                ctx: 0,
-                model_ctx: Some(131_072),
-                kv_bytes_per_token: Some(65_536),
-                mmproj_bytes: 0,
-                kv: None,
-            };
-            if let Ok(choice) = fit_auto(&listing, &input) {
-                outputs.insert("quant".into(), choice.quant.clone().into());
-                outputs.insert("n_ctx".into(), choice.ctx.into());
-                outputs.insert("kv".into(), choice.kv.as_str().into());
+        let session = target
+            .name
+            .clone()
+            .ok_or_else(|| Error::invalid("name", "the session has no local name"))?;
+        let (record, plugin) = {
+            let w = self.w();
+            if w.runtime(&account, &session).is_none() {
+                return Err(Error::new(ErrorKind::SessionGone).with("session", &session));
             }
-            outputs.insert(
-                "model_id".into(),
-                repo.rsplit('/')
-                    .next()
-                    .unwrap_or(repo)
-                    .trim_end_matches("-GGUF")
-                    .to_ascii_lowercase()
-                    .into(),
-            );
-        }
-        if let Some(v) = vram {
-            outputs.insert("vram_total_mib".into(), v.into());
-        }
-        outputs.insert("tok_per_s".into(), 64.2.into());
-        let status = RunStatus {
-            state: RunState::Ready,
-            stage: stages.last().cloned(),
-            progress: Some(1.0),
-            message: Some("ready (simulated)".into()),
-            outputs,
+            let record = w
+                .ledger
+                .live(&account, &session)
+                .and_then(|e| e.run.clone())
+                .ok_or_else(|| {
+                    Error::invalid("session", "no plugin run is recorded on it")
+                        .with("session", &session)
+                })?;
+            let plugin = w.plugins.get(&record.plugin).cloned().ok_or_else(|| {
+                Error::new(ErrorKind::PluginNotFound).with("plugin", &record.plugin)
+            })?;
+            (record, plugin)
         };
-        let _ = events.send(PluginRunEvent::Status(status.clone()));
-        Ok(PluginRunOutcome {
-            session,
-            account,
-            run_id,
-            status,
-            endpoints,
-        })
+        let result = self.simulate_run(&plugin, &account, &session, &record, None, &events, cancel);
+        self.end_run(&account, &session, &record, &result);
+        result
+    }
+
+    fn confirm_drive_access(&self, account: &AccountId, session: &str) -> Result<()> {
+        self.drive_consents.confirm(account, session)
     }
 
     fn set_secret(&self, name: &str, value: &str, _: &CancelToken) -> Result<()> {
@@ -2132,6 +2480,163 @@ pub fn mock_app_folder() -> &'static str {
 /// The simulated download: its size and the steps it takes (long enough to watch).
 const MOCK_UPDATE_SIZE: u64 = 31_457_280;
 const MOCK_UPDATE_STEPS: u64 = 16;
+
+impl MockBackend {
+    /// The stages of a run, one step each, then its end: what a run that is followed reports
+    /// (`values`: the inputs, when the run was started now).
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_run(
+        &self,
+        plugin: &LoadedPlugin,
+        account: &AccountId,
+        session: &str,
+        record: &RunRecord,
+        values: Option<&BTreeMap<String, InputValue>>,
+        events: &Events<PluginRunEvent>,
+        cancel: &CancelToken,
+    ) -> Result<PluginRunOutcome> {
+        let vram = self.w().runtime(account, session).and_then(|r| r.vram_mib);
+        let fail_stage = self.w().failures.plugin_fail_stage.clone();
+        let stages: Vec<String> = plugin
+            .manifest
+            .stages
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        for (i, stage) in stages.iter().enumerate() {
+            if self.step(cancel).is_err() {
+                return Err(Error::cancelled());
+            }
+            let status = RunStatus {
+                state: RunState::Running,
+                stage: Some(stage.clone()),
+                progress: Some((i as f64 + 0.5) / stages.len() as f64),
+                message: Some(format!("simulated {stage}")),
+                outputs: Default::default(),
+            };
+            let _ = events.send(PluginRunEvent::Status(status));
+            let _ = events.send(PluginRunEvent::Log {
+                lines: vec![format!("[mock] {stage}: working")],
+            });
+            if fail_stage.as_deref() == Some(stage.as_str()) {
+                let failed = RunStatus {
+                    state: RunState::Failed,
+                    stage: Some(stage.clone()),
+                    progress: None,
+                    message: Some(format!("simulated failure in {stage}")),
+                    outputs: Default::default(),
+                };
+                let _ = events.send(PluginRunEvent::Status(failed));
+                return Err(Error::new(ErrorKind::PluginRunFailed)
+                    .with("stage", stage)
+                    .with("message", format!("simulated failure in {stage}")));
+            }
+        }
+        let mut outputs = serde_json::Map::new();
+        // A worker reports outputs of its own choosing, and the mock knows only the llama.cpp
+        // worker's, so any other plugin's run reports none.
+        if plugin.manifest.id == LLAMA_CPP {
+            if let Some(InputValue::Text(repo)) = values.and_then(|values| values.get("repo")) {
+                let listing = mock_listing(repo);
+                let input = FitInput {
+                    vram_mib: vram.unwrap_or(16_384),
+                    ctx: 0,
+                    model_ctx: Some(131_072),
+                    kv_bytes_per_token: Some(65_536),
+                    mmproj_bytes: 0,
+                    kv: None,
+                };
+                if let Ok(choice) = fit_auto(&listing, &input) {
+                    outputs.insert("quant".into(), choice.quant.clone().into());
+                    outputs.insert("n_ctx".into(), choice.ctx.into());
+                    outputs.insert("kv".into(), choice.kv.as_str().into());
+                }
+                outputs.insert(
+                    "model_id".into(),
+                    repo.rsplit('/')
+                        .next()
+                        .unwrap_or(repo)
+                        .trim_end_matches("-GGUF")
+                        .to_ascii_lowercase()
+                        .into(),
+                );
+            }
+            if let Some(v) = vram {
+                outputs.insert("vram_total_mib".into(), v.into());
+            }
+            outputs.insert("tok_per_s".into(), 64.2.into());
+        }
+        let status = RunStatus {
+            state: RunState::Ready,
+            stage: stages.last().cloned(),
+            progress: Some(1.0),
+            message: Some("ready (simulated)".into()),
+            outputs,
+        };
+        let _ = events.send(PluginRunEvent::Status(status.clone()));
+        Ok(PluginRunOutcome {
+            session: session.to_owned(),
+            account: account.clone(),
+            run_id: record.run_id.clone(),
+            status,
+            endpoints: record.endpoints.clone(),
+        })
+    }
+
+    /// After a run was followed, like the real backend: one that failed or was cancelled is
+    /// forgotten, and the session it provisioned is stopped where the run says so.
+    fn end_run(
+        &self,
+        account: &AccountId,
+        session: &str,
+        record: &RunRecord,
+        result: &Result<PluginRunOutcome>,
+    ) {
+        let Err(error) = result else {
+            return;
+        };
+        let cancelled = error.is(ErrorKind::Cancelled);
+        if !cancelled && !error.is(ErrorKind::PluginRunFailed) {
+            return;
+        }
+        self.w().ledger.change(account, session, |e| {
+            if e.run.as_ref().is_some_and(|r| r.run_id == record.run_id) {
+                e.run = None;
+            }
+        });
+        if record.provisioned && (cancelled || record.stop_on_failure) {
+            self.give_back(account, session);
+        }
+    }
+
+    /// Stops `session`, which a run provisioned, as the run gives it back.
+    fn give_back(&self, account: &AccountId, session: &str) {
+        let endpoint = self
+            .w()
+            .runtime(account, session)
+            .map(|r| r.endpoint.clone());
+        if let Some(endpoint) = endpoint {
+            let _ = self.stop_inner(
+                &RuntimeRef {
+                    account: account.clone(),
+                    endpoint,
+                    name: Some(session.to_owned()),
+                },
+                StopReason::Provision,
+            );
+        }
+    }
+}
+
+/// A plugin's endpoints on the ports its inputs default to.
+fn default_endpoints(manifest: &Manifest) -> Vec<crate::plugins::ResolvedEndpoint> {
+    let values = manifest
+        .inputs
+        .iter()
+        .filter_map(|i| i.default.clone().map(|d| (i.id.clone(), d)))
+        .collect();
+    resolve_endpoints(manifest, &values).unwrap_or_default()
+}
 
 #[cfg(test)]
 mod tests {
@@ -2468,6 +2973,105 @@ mod tests {
     }
 
     #[test]
+    fn a_session_left_alone_is_charged_what_the_account_burns() {
+        let (m, clock) = mock(MockScenario::single());
+        let start = |accelerator| {
+            let spec = ProvisionSpec {
+                accelerator,
+                min_vram_mib: None,
+                ..m.defaults().provision_spec(m.new_session_name(None))
+            };
+            let (tx, _rx) = mpsc::channel();
+            m.provision(spec, tx, &nc()).unwrap().name
+        };
+        let runtime = |name: &str| {
+            m.runtimes(&nc())
+                .unwrap()
+                .runtimes
+                .into_iter()
+                .find(|r| r.id.name.as_deref() == Some(name))
+                .unwrap()
+        };
+        let rate = |name: &str| runtime(name).estimated_rate_cu_per_hour.unwrap();
+        // An A100 and a T4 start between two readings, so they share the rise.
+        m.refresh_usage(&[], &nc()).unwrap();
+        let a100 = start(Accelerator::A100);
+        let t4 = start(Accelerator::T4);
+        m.refresh_usage(&[], &nc()).unwrap();
+        let shared = (mock_rate(Accelerator::A100) + mock_rate(Accelerator::T4)) / 2.0;
+        assert!((rate(&t4) - shared).abs() < 1e-9, "{}", rate(&t4));
+
+        m.stop_session(&runtime(&a100).id, StopOptions::default(), &nc())
+            .unwrap();
+        for _ in 0..4 {
+            m.refresh_usage(&[], &nc()).unwrap();
+            clock.advance(Duration::from_secs(30));
+        }
+        assert!((rate(&t4) - shared).abs() < 1e-9, "{}", rate(&t4));
+        m.refresh_usage(&[], &nc()).unwrap();
+        assert_eq!(rate(&t4), mock_rate(Accelerator::T4));
+    }
+
+    #[test]
+    fn a_session_beside_a_measured_one_is_charged_what_the_account_burns_beyond_it() {
+        let (m, clock) = mock(MockScenario::single());
+        let start = |accelerator| {
+            let spec = ProvisionSpec {
+                accelerator,
+                min_vram_mib: None,
+                ..m.defaults().provision_spec(m.new_session_name(None))
+            };
+            let (tx, _rx) = mpsc::channel();
+            m.provision(spec, tx, &nc()).unwrap().name
+        };
+        let runtime = |name: &str| {
+            m.runtimes(&nc())
+                .unwrap()
+                .runtimes
+                .into_iter()
+                .find(|r| r.id.name.as_deref() == Some(name))
+                .unwrap()
+        };
+        let rate = |name: &str| runtime(name).estimated_rate_cu_per_hour.unwrap();
+        let hold = || {
+            for _ in 0..4 {
+                m.refresh_usage(&[], &nc()).unwrap();
+                clock.advance(Duration::from_secs(30));
+            }
+            m.refresh_usage(&[], &nc()).unwrap();
+        };
+        // A T4 runs alone until it is measured.
+        m.refresh_usage(&[], &nc()).unwrap();
+        let t4 = start(Accelerator::T4);
+        hold();
+        // An A100 starts between the same two readings as a CPU in the
+        // browser, so its estimate holds the CPU's rate too.
+        let account = runtime(&t4).id.account;
+        let cpu = m.add_unmanaged_runtime(&account, Accelerator::None);
+        let a100 = start(Accelerator::A100);
+        m.refresh_usage(&[], &nc()).unwrap();
+        let both = mock_rate(Accelerator::A100) + mock_rate(Accelerator::None);
+        assert!((rate(&a100) - both).abs() < 1e-9, "{}", rate(&a100));
+
+        let browser = RuntimeRef {
+            account,
+            endpoint: cpu,
+            name: None,
+        };
+        m.stop_session(&browser, StopOptions::default(), &nc())
+            .unwrap();
+        for _ in 0..4 {
+            m.refresh_usage(&[], &nc()).unwrap();
+            clock.advance(Duration::from_secs(30));
+        }
+        assert!((rate(&a100) - both).abs() < 1e-9, "{}", rate(&a100));
+        m.refresh_usage(&[], &nc()).unwrap();
+        let a100_rate = mock_rate(Accelerator::A100);
+        assert!((rate(&a100) - a100_rate).abs() < 1e-9, "{}", rate(&a100));
+        assert_eq!(rate(&t4), mock_rate(Accelerator::T4));
+    }
+
+    #[test]
     fn provision_retries_to_80_gb_and_respects_the_session_cap() {
         let (m, _) = mock(MockScenario::single());
         let mut spec = m.defaults().provision_spec(m.new_session_name(None));
@@ -2653,6 +3257,89 @@ mod tests {
             assert!(told, "the retry is only reported once provisioning is over");
             assert_eq!(run.join().unwrap().unwrap().status.state, RunState::Ready);
         });
+    }
+
+    #[test]
+    fn a_run_of_another_plugin_reports_none_of_the_llama_cpp_outputs() {
+        let (m, _) = mock(MockScenario::single());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("plugin.toml"),
+            "api = 1\nid = \"images\"\nversion = \"0.1.0\"\n[name]\nen = \"Images\"\n\
+             [[inputs]]\nid = \"repo\"\ntype = \"text\"\n[inputs.label]\nen = \"Repository\"\n\
+             [run]\nscript = \"main.py\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("main.py"), "print('hi')\n").unwrap();
+        let preview = m.inspect_plugin_folder(dir.path()).unwrap();
+        m.install_plugin(&preview).unwrap();
+        let mut spec = m.plugin_run_template("images").unwrap();
+        spec.inputs.insert(
+            "repo".into(),
+            crate::plugins::InputValue::Text("someone/model".into()),
+        );
+        let (tx, _rx) = mpsc::channel();
+        let out = m.run_plugin(spec, tx, &nc()).unwrap();
+        assert_eq!(out.status.state, RunState::Ready);
+        assert!(out.status.outputs.is_empty(), "{:?}", out.status.outputs);
+    }
+
+    fn install_drive_plugin(m: &MockBackend) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("plugin.toml"),
+            "api = 1\nid = \"drive-demo\"\nversion = \"0.1.0\"\nneeds = [\"drive\"]\n\
+             [name]\nen = \"Drive demo\"\n[run]\nscript = \"main.py\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("main.py"), "print('hi')\n").unwrap();
+        let preview = m.inspect_plugin_folder(dir.path()).unwrap();
+        m.install_plugin(&preview).unwrap();
+    }
+
+    #[test]
+    fn drive_is_connected_only_when_the_run_asks_and_waits_for_the_users_consent() {
+        let (m, clock) = mock(MockScenario::single());
+        install_drive_plugin(&m);
+        let drive_steps = |rx: mpsc::Receiver<PluginRunEvent>| -> Vec<DriveStep> {
+            rx.try_iter()
+                .filter_map(|e| match e {
+                    PluginRunEvent::Drive { step, .. } => Some(step),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let spec = m.plugin_run_template("drive-demo").unwrap();
+        assert!(!spec.drive, "off until the user turns it on");
+        m.run_plugin(spec, tx, &nc()).unwrap();
+        assert!(drive_steps(rx).is_empty());
+
+        // Nobody says access was allowed: the run gives up and stops the runtime it started.
+        let mut spec = m.plugin_run_template("drive-demo").unwrap();
+        spec.drive = true;
+        let before = m.runtimes(&nc()).unwrap().runtimes.len();
+        let started = clock.now();
+        let (tx, rx) = mpsc::channel();
+        let err = m.run_plugin(spec, tx, &nc()).unwrap_err();
+        assert!(err.is(ErrorKind::DriveNotConnected), "{err:?}");
+        assert!(clock.now().duration_since(started).unwrap() > drive::CONSENT_WAIT);
+        assert_eq!(
+            drive_steps(rx),
+            [
+                DriveStep::Connecting,
+                DriveStep::Consent {
+                    url: MOCK_DRIVE_CONSENT_URL.into()
+                }
+            ]
+        );
+        assert_eq!(m.runtimes(&nc()).unwrap().runtimes.len(), before);
+        let account = m.accounts(&nc()).unwrap().active.unwrap();
+        assert!(
+            m.confirm_drive_access(&account, "anything").is_err(),
+            "nothing waits"
+        );
     }
 
     #[test]
@@ -3047,9 +3734,9 @@ mod tests {
             watchdog_restart_fails: true,
             ..d()
         });
-        assert!(!m.set_auto_stop(&big, hour, &nc()).unwrap().armed);
+        assert!(!m.set_auto_stop(&big, hour, &nc()).unwrap().watchdog.armed);
         off();
-        assert!(m.set_auto_stop(&big, hour, &nc()).unwrap().armed);
+        assert!(m.set_auto_stop(&big, hour, &nc()).unwrap().watchdog.armed);
     }
 
     fn tracked_watchdog(m: &MockBackend, name: &str) -> (Runtime, WatchdogInfo) {
@@ -3087,7 +3774,7 @@ mod tests {
 
         // "Set auto-stop": the watchdog runs on the runtime again.
         let hour = Duration::from_secs(3600);
-        let info = m.set_auto_stop(&rt.id, hour, &nc()).unwrap();
+        let info = m.set_auto_stop(&rt.id, hour, &nc()).unwrap().watchdog;
         assert!(info.armed && !info.cancelled);
         assert_eq!(info.idle_timeout, Some(Duration::from_secs(900)));
         let (rt, wd) = tracked_watchdog(&m, "t4-wd");
@@ -3101,7 +3788,7 @@ mod tests {
             ..MockFailures::default()
         });
         let before = m.now();
-        let info = m.set_auto_stop(&rt.id, hour, &nc()).unwrap();
+        let info = m.set_auto_stop(&rt.id, hour, &nc()).unwrap().watchdog;
         assert!(!info.armed && !info.cancelled);
         assert_eq!(info.deadline, None);
         assert_eq!(info.idle_timeout, Some(Duration::from_secs(900)));
@@ -3118,12 +3805,12 @@ mod tests {
         // Trying again once it can start works; after that the running
         // watchdog is only moved, so the switch no longer matters.
         m.set_failures(MockFailures::default());
-        assert!(m.set_auto_stop(&rt.id, hour, &nc()).unwrap().armed);
+        assert!(m.set_auto_stop(&rt.id, hour, &nc()).unwrap().watchdog.armed);
         m.set_failures(MockFailures {
             watchdog_restart_fails: true,
             ..MockFailures::default()
         });
-        let info = m.set_auto_stop(&rt.id, hour * 2, &nc()).unwrap();
+        let info = m.set_auto_stop(&rt.id, hour * 2, &nc()).unwrap().watchdog;
         assert!(info.armed);
         assert_eq!(info.deadline, Some(m.now() + hour * 2));
     }
@@ -3152,9 +3839,10 @@ mod tests {
         let (rt, wd) = tracked_watchdog(&m, "t4-ext");
         assert_eq!(wd, set.watchdog);
         assert_eq!(rt.auto_stop_at, Some(first_stop + 2 * hour));
+        assert_eq!(Some(set.auto_stop_at()), rt.auto_stop_at);
 
         // Setting an auto-stop counts from now, whatever time was left.
-        let info = m.set_auto_stop(&rt.id, hour, &nc()).unwrap();
+        let info = m.set_auto_stop(&rt.id, hour, &nc()).unwrap().watchdog;
         let set_stop = m.now() + hour;
         assert_eq!(info.deadline, Some(set_stop));
         clock.advance(hour / 2);
@@ -3170,6 +3858,135 @@ mod tests {
         let set = m.extend_session(&rt.id, hour, &nc()).unwrap();
         assert_eq!(set.runtime, hour);
         assert_eq!(set.watchdog.deadline, Some(m.now() + hour));
+
+        // A stop only the app holds counts from when it was set, however late it is read.
+        m.cancel_auto_stop(&rt.id, &nc()).unwrap();
+        m.set_failures(MockFailures {
+            watchdog_restart_fails: true,
+            ..MockFailures::default()
+        });
+        let set = m.extend_session(&rt.id, hour, &nc()).unwrap();
+        assert!(!set.watchdog.armed);
+        clock.advance(hour / 4);
+        let (rt, _) = tracked_watchdog(&m, "t4-ext");
+        assert_eq!(Some(set.auto_stop_at()), rt.auto_stop_at);
+    }
+
+    #[test]
+    fn an_extension_when_due_waits_until_no_more_than_one_is_left() {
+        // Without a step on the clock, the call reads exactly the time left set up here.
+        let (mut cfg, clock) = MockConfig::headless(MockScenario::single());
+        cfg.step_delay = Duration::ZERO;
+        let m = MockBackend::new(cfg);
+        let (tx, _rx) = mpsc::channel();
+        let spec = ProvisionSpec {
+            accelerator: Accelerator::T4,
+            ..m.defaults().provision_spec("t4-due")
+        };
+        m.provision(spec, tx, &nc()).unwrap();
+        let (rt, _) = tracked_watchdog(&m, "t4-due");
+        let account = rt.id.account.clone();
+        let limit = m.defaults().max_runtime.unwrap();
+        let second = Duration::from_secs(1);
+        let entry = |m: &MockBackend| m.w().ledger.live(&account, "t4-due").cloned().unwrap();
+        let alive = |m: &MockBackend| m.w().runtime(&account, "t4-due").unwrap().watchdog_alive;
+        let refused = |m: &MockBackend, by: Duration| {
+            let error = m.extend_session_if_due(&rt.id, by, &nc()).unwrap_err();
+            assert!(error.is(ErrorKind::ExtensionNotDue), "{error}");
+        };
+
+        // A fresh runtime has one runtime limit left, which is one extension's worth.
+        let set = m.extend_session_if_due(&rt.id, limit, &nc()).unwrap();
+        assert_eq!(set.runtime, 2 * limit);
+        let stop = set.auto_stop_at();
+        let before = entry(&m);
+        refused(&m, limit);
+        assert_eq!(entry(&m), before, "the ledger is left as it was");
+        assert!(alive(&m));
+        assert_eq!(tracked_watchdog(&m, "t4-due").0.auto_stop_at, Some(stop));
+
+        // Both sides of the boundary, as time passes.
+        clock.advance(stop.duration_since(m.now()).unwrap() - limit - second);
+        refused(&m, limit);
+        assert_eq!(entry(&m), before);
+        clock.advance(second);
+        let set = m.extend_session_if_due(&rt.id, limit, &nc()).unwrap();
+        assert_eq!(
+            set.auto_stop_at(),
+            stop + limit,
+            "exactly one extension's worth was left"
+        );
+
+        // The window's own extension still adds, however much is left.
+        let stop = set.auto_stop_at();
+        let set = m.extend_session(&rt.id, limit, &nc()).unwrap();
+        assert_eq!(set.auto_stop_at(), stop + limit);
+
+        // A watchdog that is not running is not started again by a refused call.
+        m.cancel_auto_stop(&rt.id, &nc()).unwrap();
+        m.set_failures(MockFailures {
+            watchdog_restart_fails: true,
+            ..MockFailures::default()
+        });
+        assert!(
+            !m.set_auto_stop(&rt.id, 3 * limit, &nc())
+                .unwrap()
+                .watchdog
+                .armed
+        );
+        m.set_failures(MockFailures::default());
+        let before = entry(&m);
+        refused(&m, limit);
+        assert!(!alive(&m), "the watchdog was not started again");
+        assert_eq!(entry(&m), before);
+    }
+
+    #[test]
+    fn an_auto_stop_if_none_is_set_only_where_none_is_ahead() {
+        // Without a step on the clock, the call reads exactly the time left set up here.
+        let (mut cfg, clock) = MockConfig::headless(MockScenario::single());
+        cfg.step_delay = Duration::ZERO;
+        let m = MockBackend::new(cfg);
+        let (tx, _rx) = mpsc::channel();
+        let spec = ProvisionSpec {
+            accelerator: Accelerator::T4,
+            ..m.defaults().provision_spec("t4-none")
+        };
+        m.provision(spec, tx, &nc()).unwrap();
+        let (rt, _) = tracked_watchdog(&m, "t4-none");
+        let account = rt.id.account.clone();
+        let limit = m.defaults().max_runtime.unwrap();
+        let entry = |m: &MockBackend| m.w().ledger.live(&account, "t4-none").cloned().unwrap();
+        let refused = |m: &MockBackend| {
+            let error = m.set_auto_stop_if_none(&rt.id, limit, &nc()).unwrap_err();
+            assert!(error.is(ErrorKind::HasAutoStop), "{error}");
+        };
+
+        // One that is ahead stays where it is, however close.
+        let stop = tracked_watchdog(&m, "t4-none").0.auto_stop_at.unwrap();
+        let before = entry(&m);
+        refused(&m);
+        assert_eq!(entry(&m), before, "the ledger is left as it was");
+        clock.advance(stop.duration_since(m.now()).unwrap() - Duration::from_secs(1));
+        refused(&m);
+        assert_eq!(entry(&m), before);
+
+        // Once there is none, it is set a runtime limit from now.
+        m.cancel_auto_stop(&rt.id, &nc()).unwrap();
+        let set = m.set_auto_stop_if_none(&rt.id, limit, &nc()).unwrap();
+        assert_eq!(set.runtime, limit);
+        assert!(set.watchdog.armed);
+        assert_eq!(set.auto_stop_at(), m.now() + limit);
+        refused(&m);
+        assert_eq!(
+            tracked_watchdog(&m, "t4-none").0.auto_stop_at,
+            Some(set.auto_stop_at())
+        );
+
+        // The window's own set still moves it.
+        clock.advance(Duration::from_secs(60));
+        let moved = m.set_auto_stop(&rt.id, limit, &nc()).unwrap();
+        assert_eq!(moved.auto_stop_at(), m.now() + limit);
     }
 
     #[test]
@@ -3275,5 +4092,83 @@ mod tests {
         h.join().unwrap();
         assert!(r.unwrap_err().is(ErrorKind::Cancelled));
         assert!(m.runtimes(&nc()).unwrap().runtimes.is_empty());
+    }
+
+    #[test]
+    fn code_runs_for_a_while_and_ends_as_the_switch_says() {
+        let (m, clock) = mock(MockScenario::demo());
+        let named = |m: &MockBackend, name: &str| {
+            m.runtimes(&nc())
+                .unwrap()
+                .runtimes
+                .into_iter()
+                .find(|r| r.id.name.as_deref() == Some(name))
+                .unwrap()
+                .id
+        };
+        let target = named(&m, "t4-91c2");
+        let run = m
+            .start_code(&target, CodeLanguage::Bash, "nvidia-smi\nls\n", &nc())
+            .unwrap();
+        assert_eq!(run.dir, crate::vm::code_dir(&run.id));
+        let first = m.poll_code(&run, 0, &nc()).unwrap();
+        assert!(first.running && first.exit_code.is_none());
+        assert!(
+            first
+                .output
+                .starts_with("[mock] 2 line(s) of Bash started on t4-91c2\n")
+        );
+        clock.advance(MOCK_CODE_RUN);
+        let last = m.poll_code(&run, first.offset, &nc()).unwrap();
+        assert!(!last.running);
+        assert_eq!(last.exit_code, Some(0));
+        assert!(last.output.ends_with("[mock] done\n"), "only what is new");
+        assert!(!m.stop_code(&run, &nc()).unwrap(), "nothing left to stop");
+
+        m.set_failures(MockFailures {
+            code_fails: true,
+            ..MockFailures::default()
+        });
+        let run = m
+            .start_code(&target, CodeLanguage::Python, "1/0", &nc())
+            .unwrap();
+        clock.advance(MOCK_CODE_RUN);
+        let failed = m.poll_code(&run, 0, &nc()).unwrap();
+        assert_eq!(failed.exit_code, Some(1));
+        assert!(failed.output.contains("Traceback"));
+
+        let run = m
+            .start_code(&target, CodeLanguage::Python, "import time", &nc())
+            .unwrap();
+        assert!(m.stop_code(&run, &nc()).unwrap());
+        let stopped = m.poll_code(&run, 0, &nc()).unwrap();
+        assert!(!stopped.running && stopped.exit_code.is_none());
+
+        let unnamed = m
+            .runtimes(&nc())
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .find(|r| r.id.name.is_none())
+            .unwrap()
+            .id;
+        assert!(
+            m.start_code(&unnamed, CodeLanguage::Python, "1", &nc())
+                .unwrap_err()
+                .is(ErrorKind::InvalidInput)
+        );
+        let elsewhere = named(&m, "cpu-0b5e");
+        assert!(
+            m.start_code(&elsewhere, CodeLanguage::Python, "1", &nc())
+                .unwrap_err()
+                .is(ErrorKind::AccountNotActive)
+        );
+        m.stop_session(&target, StopOptions::default(), &nc())
+            .unwrap();
+        assert!(
+            m.poll_code(&run, 0, &nc())
+                .unwrap_err()
+                .is(ErrorKind::SessionGone)
+        );
     }
 }

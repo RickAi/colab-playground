@@ -8,13 +8,17 @@ pub mod backend;
 pub mod cli;
 pub mod clock;
 pub mod defaults;
+pub mod drive;
 pub mod error;
 pub mod guard;
 pub mod hf;
 pub mod host;
 pub mod hostfs;
 pub mod http;
+pub mod location;
+#[cfg(feature = "mock")]
 pub mod mock;
+pub mod outside;
 pub mod paths;
 pub mod plugins;
 pub mod provision;

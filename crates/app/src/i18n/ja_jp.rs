@@ -92,6 +92,78 @@ pub(super) const MESSAGES: Messages = &[
         "保存されていません：構成フォルダーが見つかりませんでした。",
     ),
     (SETTINGS_FILE_OPEN, "フォルダーを開く"),
+    (SETTINGS_CONTROL_SECTION_TITLE, "コマンド ライン"),
+    (
+        SETTINGS_CONTROL_SECTION_DESCRIPTION,
+        "このコンピューターのスクリプトや AI エージェントが Colab Playground と連携できるようにします。",
+    ),
+    (SETTINGS_CONTROL_TITLE, "コマンド ラインからの操作を許可"),
+    (
+        SETTINGS_CONTROL_DESCRIPTION,
+        "オンにすると、このコンピューターであなたが実行するプログラムがこのアプリの ctl コマンドで、アカウント、ランタイム、使用量をこのウィンドウの表示どおりに読み取れます。これだけでは何も変更できません。",
+    ),
+    (SETTINGS_CONTROL_CHANGES_TITLE, "変更も許可"),
+    (
+        SETTINGS_CONTROL_CHANGES_DESCRIPTION,
+        "オンにすると、それらのプログラムが使用中のアカウントでランタイムを開始し、その自動停止を延長または設定し、ポートを転送し、その上でコードを実行できるほか、保存済みのどのアカウントのランタイムも停止し、使用量を更新し、保存済みのアカウントを切り替えることができます。実行されたコードはそのランタイム上のあらゆるものを変更できます。ランタイムは停止するまでコンピューティング ユニットを消費します。既定値と上限はそのまま適用され、変更できるのはこのウィンドウだけです。",
+    ),
+    (SETTINGS_CONTROL_PROGRAM_TITLE, "実行するプログラム"),
+    (
+        SETTINGS_CONTROL_PROGRAM_DESCRIPTION,
+        "スクリプトや AI エージェントは、このファイルに ctl とコマンドを付けて実行します（例：ctl status）。アプリを移動すると、このパスも変わります。",
+    ),
+    (
+        CONTROL_OFF,
+        "コマンド ラインからの操作はオフになっています。{app} の {page} → {section} → {setting} でオンにしてください。",
+    ),
+    (
+        CONTROL_CHANGES_OFF,
+        "コマンド ラインからの変更はオフになっています。{app} の {page} → {section} → {setting} でオンにしてください。",
+    ),
+    (
+        CTL_STARTING_TOAST,
+        "コマンド ラインからの指示で {name} を開始しています",
+    ),
+    (
+        CTL_STOPPING_TOAST,
+        "コマンド ラインからの指示で {name} を停止しています",
+    ),
+    (
+        CTL_CANCELLING_TOAST,
+        "コマンド ラインからの指示で {name} の開始をキャンセルしています",
+    ),
+    (
+        CTL_RUNNING_CODE_TOAST,
+        "コマンド ラインからの指示で {name} でコードを実行しています",
+    ),
+    (
+        CTL_STOPPING_CODE_TOAST,
+        "コマンド ラインからの指示で {name} で実行中のコードを停止しています",
+    ),
+    (
+        CTL_EXTENDING_TOAST,
+        "コマンド ラインからの指示で {name} の自動停止を延長しています",
+    ),
+    (
+        CTL_FORWARDING_TOAST,
+        "コマンド ラインからの指示で {name} のポート {port} を転送しています",
+    ),
+    (
+        CTL_CLOSING_FORWARD_TOAST,
+        "コマンド ラインからの指示で localhost:{port} の転送を閉じています",
+    ),
+    (
+        CTL_SETTING_AUTO_STOP_TOAST,
+        "コマンド ラインからの指示で {name} に自動停止を設定しています",
+    ),
+    (
+        CTL_REFRESHING_TOAST,
+        "コマンド ラインからの指示で使用量とランタイムを更新しています",
+    ),
+    (
+        CTL_SWITCHING_TOAST,
+        "コマンド ラインからの指示で {email} に切り替えています",
+    ),
     (
         TOAST_OPEN_FOLDER_FAILED_TITLE,
         "フォルダーを開けませんでした",
@@ -214,9 +286,16 @@ pub(super) const MESSAGES: Messages = &[
     (INSTALL_START, "インストール"),
     (INSTALL_RUNNING, "Colab CLI をインストールしています…"),
     (INSTALL_CANCELLING, "キャンセルしています…"),
-    (INSTALL_DONE, "Colab CLI がインストールされました。"),
     (INSTALL_FAILED, "インストールに失敗しました"),
     (INSTALL_CANCELLED, "インストールはキャンセルされました。"),
+    (
+        INSTALL_NOT_FOUND_TITLE,
+        "インストールは完了しましたが、colab が見つかりません",
+    ),
+    (
+        INSTALL_NOT_FOUND_BODY,
+        "このアプリが探さないフォルダーにある可能性があります。場所は下のログに表示されているかもしれません。設定の「Colab CLI の場所」に colab のフルパスを入力してください。",
+    ),
     (SUMMARY_TITLE, "コンピューティング ユニット"),
     (SUMMARY_ACTIVE, "使用中のアカウント：{email}"),
     (SUMMARY_BALANCE, "残高"),
@@ -547,6 +626,14 @@ pub(super) const MESSAGES: Messages = &[
         ERR_SESSION_LIMIT,
         "このアカウントでは、すでに上限の {limit} 件のランタイムが実行されています。",
     ),
+    (
+        ERR_EXTENSION_NOT_DUE,
+        "延長されませんでした。コマンド ラインから自動停止を延長できるのは、残り時間が 1 回の延長分以下のときだけです。今すぐ延長するには、ランタイムの「延長」を使用してください。",
+    ),
+    (
+        ERR_HAS_AUTO_STOP,
+        "設定されませんでした。このランタイムにはすでに自動停止があり、コマンド ラインからは延長でのみ変更できます。",
+    ),
     (ERR_BUSY, "別のアカウント操作を実行中です。"),
     (
         ERR_PROVISION_EXHAUSTED,
@@ -566,6 +653,10 @@ pub(super) const MESSAGES: Messages = &[
         "そのプラグインはインストールされていません。",
     ),
     (ERR_PLUGIN_RUN_FAILED, "プラグインがエラーで停止しました。"),
+    (
+        ERR_CODE_FAILED,
+        "コードが失敗しました。終了コードが 0 以外だったか、ランタイム上の何かによって終了されました。",
+    ),
     (ERR_HEALTH_CHECK_FAILED, "サービスが応答しませんでした。"),
     (
         ERR_GIT_FAILED,
@@ -673,6 +764,36 @@ pub(super) const MESSAGES: Messages = &[
         "ブラウザーまたは別のツールで開かれたものです。停止されるまで課金が続き、このアプリはこのランタイムを自動停止しません。",
     ),
     (RUNTIME_HIGH_MEM, "ハイメモリ"),
+    (RUNTIME_LOCATION, "所在地"),
+    (COUNTRY_AUSTRALIA, "オーストラリア"),
+    (COUNTRY_BELGIUM, "ベルギー"),
+    (COUNTRY_BRAZIL, "ブラジル"),
+    (COUNTRY_CANADA, "カナダ"),
+    (COUNTRY_CHILE, "チリ"),
+    (COUNTRY_FINLAND, "フィンランド"),
+    (COUNTRY_FRANCE, "フランス"),
+    (COUNTRY_GERMANY, "ドイツ"),
+    (COUNTRY_HONG_KONG, "香港"),
+    (COUNTRY_INDIA, "インド"),
+    (COUNTRY_INDONESIA, "インドネシア"),
+    (COUNTRY_ISRAEL, "イスラエル"),
+    (COUNTRY_ITALY, "イタリア"),
+    (COUNTRY_JAPAN, "日本"),
+    (COUNTRY_MEXICO, "メキシコ"),
+    (COUNTRY_NETHERLANDS, "オランダ"),
+    (COUNTRY_POLAND, "ポーランド"),
+    (COUNTRY_QATAR, "カタール"),
+    (COUNTRY_SAUDI_ARABIA, "サウジアラビア"),
+    (COUNTRY_SINGAPORE, "シンガポール"),
+    (COUNTRY_SOUTH_AFRICA, "南アフリカ"),
+    (COUNTRY_SOUTH_KOREA, "韓国"),
+    (COUNTRY_SPAIN, "スペイン"),
+    (COUNTRY_SWEDEN, "スウェーデン"),
+    (COUNTRY_SWITZERLAND, "スイス"),
+    (COUNTRY_TAIWAN, "台湾"),
+    (COUNTRY_THAILAND, "タイ"),
+    (COUNTRY_UNITED_KINGDOM, "イギリス"),
+    (COUNTRY_UNITED_STATES, "アメリカ"),
     (RUNTIME_STOPPING, "停止しています…"),
     (RUNTIME_FORWARDS, "転送中のポート"),
     (RUNTIME_EXTEND_BY, "{time}延長"),
@@ -702,6 +823,7 @@ pub(super) const MESSAGES: Messages = &[
     (ENDED_TITLE, "最近終了"),
     (ENDED_LINE, "{name} · {email}"),
     (ENDED_USER, "手動で停止しました。"),
+    (ENDED_COMMAND_LINE, "コマンド ラインから停止しました。"),
     (ENDED_GUARD, "コストガードにより停止：{why}"),
     (
         ENDED_VANISHED,
@@ -879,7 +1001,9 @@ pub(super) const MESSAGES: Messages = &[
     (PLUGINS_LOADING, "プラグインを読み込んでいます…"),
     (PLUGIN_BUILT_IN, "組み込み"),
     (PLUGIN_OFF, "無効"),
+    (PLUGIN_UNLOADABLE, "読み込み失敗"),
     (PLUGIN_ENABLED, "有効"),
+    (PLUGIN_ON_OVERVIEW, "概要に表示"),
     (PLUGIN_OPEN, "開く"),
     (
         PLUGIN_BUILT_IN_REMOVE,
@@ -891,6 +1015,7 @@ pub(super) const MESSAGES: Messages = &[
         PLUGIN_INSTALL_HINT,
         "このコンピューター上のフォルダーまたは Git URL からインストールします。何をするプラグインかは、インストールする前に確認できます。",
     ),
+    (PLUGIN_COMMUNITY, "コミュニティプラグイン"),
     (PLUGIN_SOURCE, "フォルダーまたは Git URL"),
     (
         PLUGIN_SOURCE_PLACEHOLDER,
@@ -991,6 +1116,10 @@ pub(super) const MESSAGES: Messages = &[
         RUN_LOG_SKIPPED,
         "ログの一部はここに表示されていません。スクリプトの書き込みがアプリの読み取りより速かったためです。ログ全体はランタイムの {path} にあります。",
     ),
+    (
+        RUN_LOG_WITHHELD,
+        "ここにはログを表示しません。このデプロイに渡した秘密の値をランタイムが把握しておらず、隠せないためです。ログ全体はランタイムの {path} にあります。",
+    ),
     (RUN_OUTPUTS, "詳細"),
     (RUN_READY, "準備ができました。アドレスは下にあります。"),
     (RUN_FAILED, "デプロイに失敗しました"),
@@ -1022,6 +1151,10 @@ pub(super) const MESSAGES: Messages = &[
         "キャンセルするとスクリプトは停止しますが、セッションは実行を続けます。",
     ),
     (RUN_READY_TOAST, "「{name}」の準備ができました"),
+    (
+        RUN_REATTACHED_TOAST,
+        "{session} に再接続しました：「{name}」",
+    ),
     (RUN_BANNER_RUNNING, "「{name}」を実行しています。"),
     (RUN_BANNER_READY, "「{name}」の準備ができました。"),
     (RUN_BANNER_FAILED, "「{name}」は失敗しました。"),
@@ -1062,10 +1195,10 @@ pub(super) const MESSAGES: Messages = &[
         "推定値です。最終的な選択は、割り当てられた GPU に応じてランタイムが行います。",
     ),
     // Overview quick deploy
-    (DEPLOY_TITLE, "モデルをデプロイ"),
+    (DEPLOY_TITLE, "クイックデプロイ"),
     (
         DEPLOY_SUBTITLE,
-        "ランタイムの開始からモデルの提供までを一度に行います。",
+        "ランタイムの開始から準備までを一度に行います。",
     ),
     (DEPLOY_ACTION, "デプロイ"),
     // Fix round
@@ -1153,7 +1286,7 @@ pub(super) const MESSAGES: Messages = &[
     (UPDATE_AUTO, "アップデートを自動で確認"),
     (
         UPDATE_AUTO_HINT,
-        "1 日に 1 回 GitHub に問い合わせます。送信するのはアプリのバージョンだけです。",
+        "起動するたびに、また起動中は 1 日に 1 回 GitHub に問い合わせます。送信するのはアプリのバージョンだけです。",
     ),
     (
         UPDATE_NOTICE_TITLE,
@@ -1376,5 +1509,61 @@ pub(super) const MESSAGES: Messages = &[
     (
         PROV_RATE_PUBLISHED,
         "ほかのユーザーが公開した値です。アプリが測定すると置き換わります。",
+    ),
+    (SETTINGS_SPONSOR_TITLE, "スポンサー"),
+    (
+        SETTINGS_SPONSOR_DESCRIPTION,
+        "Colab Playground は無料のオープンソース ソフトウェアです。GitHub でスポンサーになると、開発の継続を支援できます。",
+    ),
+    (SETTINGS_SPONSOR, "GitHub でスポンサーになる"),
+    (
+        PLUGIN_NEEDS_DRIVE,
+        "Google ドライブ（デプロイ時に接続した場合）",
+    ),
+    (RUN_DRIVE_TITLE, "Google ドライブ"),
+    (RUN_DRIVE_SWITCH, "Google ドライブを接続"),
+    (
+        RUN_DRIVE_ON,
+        "プラグインの開始前に、ブラウザーでアクセスを許可します。ランタイムが停止するまで、その上のすべてのコード（このプラグインを含む）が、ドライブ内のすべてを読み取り、変更し、削除できます。",
+    ),
+    (
+        RUN_DRIVE_ON_CONNECTED,
+        "このセッションにはドライブが接続済みのため、その後に切断されていなければ、プラグインは改めて確認せずにフォルダーを受け取ります。",
+    ),
+    (
+        RUN_DRIVE_OFF,
+        "プラグインは Google ドライブなしで実行されます。",
+    ),
+    (
+        RUN_DRIVE_OFF_CONNECTED,
+        "このセッションにはドライブが接続済みのため、オフにしてもプラグインはドライブにアクセスできます。",
+    ),
+    (
+        RUN_TARGET_DRIVE,
+        "{name} には Google ドライブが接続されています。停止するまで、その上のすべてのコード（このプラグインを含む）が、ドライブ内のすべてを読み取り、変更し、削除できます。",
+    ),
+    (RUN_DRIVE_CONNECTING, "Google ドライブを接続しています…"),
+    (
+        RUN_DRIVE_CONSENT,
+        "認証ページを開いて {email} としてアクセスを許可してから、ここに戻って「続行」をクリックしてください。Colab が待つのは約 2 分です。",
+    ),
+    (
+        RUN_DRIVE_MISSED,
+        "Colab はドライブへのアクセス権を受け取れませんでした。認証ページで {email} としてアクセスを許可してから、「続行」をクリックしてください。",
+    ),
+    (RUN_DRIVE_OPEN, "認証ページを開く"),
+    (RUN_DRIVE_CONTINUE, "続行"),
+    (
+        RUN_DRIVE_CONNECTED,
+        "ランタイムが停止するまで接続されています。プラグインは {folder} でファイルを見つけます。",
+    ),
+    (RUNTIME_DRIVE, "ドライブ接続中"),
+    (
+        RUNTIME_DRIVE_HINT,
+        "このランタイムには、停止するまで Google ドライブが接続されています。その上のすべてのコードが、ドライブ内のすべてを読み取り、変更し、削除できます。",
+    ),
+    (
+        ERR_DRIVE_NOT_CONNECTED,
+        "Google ドライブを接続できませんでした。",
     ),
 ];

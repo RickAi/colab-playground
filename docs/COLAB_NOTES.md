@@ -34,6 +34,38 @@ when changing either.
 - In 0.8.0 an unknown `--gpu` value is rejected; older releases silently fell
   back to A100. Validate locally either way.
 
+## Where a runtime runs
+
+- Colab picks the region. `colab new` (0.8.0) sends only the accelerator,
+  variant and shape, the Colab API's `runtimes.create` takes no location
+  either, and neither the CLI's assignment models nor the API's `Runtime`
+  report one.
+- The host of the runtime's proxy URL names it:
+  `8080-m-s-…-b.us-west1.prod.r.colab.dev`. The CLI keeps that URL in its
+  state file, and every assignment it lists carries the same host. Seen on two
+  CPU runtimes (2026-11-27, `us-west1` and `us-central1`); whether GPU and TPU
+  hosts look the same is not known.
+- On the first, the metadata server answered `instance/zone` with 404, no
+  environment variable named a region, and two IP geolocation services
+  (Cloudflare's `cdn-cgi/trace`, ipinfo.io) placed its address in The Dalles,
+  Oregon, where `us-west1` is.
+
+## The runtime's Jupyter server
+
+- The CLI reaches it at the runtime's proxy URL with the query parameters
+  `authuser=0` and `colab-runtime-proxy-token` (its `ContentsClient`). The URL
+  and the token are in the state file and in every listed assignment.
+- `/api/status`'s `started` and the VM's `/proc/uptime` say when the VM came
+  up, not when Colab assigned it. On a CPU runtime (2026-12-01) both were about
+  15 minutes before `colab new` began: Colab starts VMs ahead. Nothing on the
+  server tells how long a runtime opened in the browser has billed.
+- On the same runtime, `/api/status` never moved `last_activity`.
+  `GET /api/sessions` moved it, and did not with `no_track_activity=1`; four
+  `GET /api/contents/...` reads, three without that parameter, did not. Until
+  the first `/api/sessions` it held a time from before the assignment; from
+  16 s after that call it moved about every 45 s with no client connected, for
+  reasons not known. Right after `colab new`, `/api/sessions` returned none.
+
 ## The CLI's state (`--config`)
 
 - `colab sessions` (and any command that resolves a session) **prunes local
@@ -44,6 +76,11 @@ when changing either.
 - `colab new -s NAME` with a name that already exists silently overwrites the
   local record; the previous VM becomes an unnamed `[?]` orphan. Never reuse a
   name that is still listed.
+- `colab new` writes the record, and a `session_created` line with the
+  `endpoint` to `~/.config/colab-cli/history/<name>.jsonl`, only once the
+  runtime is ready: on a CPU runtime (2026-12-01), 5 s after `new` began, as it
+  returned. The record holds no time, so that line is the only one on the host
+  of when the CLI got a runtime.
 - `[?]` in `colab sessions` is an assignment without a local record (opened in
   the browser, created under another state file, or a failed `new`). It still
   bills. `colab stop` cannot address it by name; it can be released through
@@ -86,6 +123,11 @@ when changing either.
   `%%bash` through `exec` ended in "RuntimeError: Connection was lost." with
   nothing started. Start work with `subprocess.Popen(..., start_new_session=True)`;
   the `exec` call returns in seconds and the host polls with short `exec` calls.
+- Every `exec` on a runtime goes to the same kernel, which runs one cell at a
+  time: a cell that waits holds up every later `exec` there. A call that reaches
+  its `--timeout` exits 1 ("Timeout waiting for output") but leaves its cell
+  running, since the CLI does not interrupt the kernel. Plugin runs and
+  `ctl exec` both start their work as a process of its own for these reasons.
 
 ## `colab ssh`
 
@@ -94,13 +136,54 @@ when changing either.
   ssh once blocked the tunnel (and vice versa). The tunnel owns the ssh slot;
   everything else uses `colab exec`.
 - **Cost trap:** `colab ssh --proxy-mode -s NAME` *creates* a runtime when
-  `NAME` is not in its state file. A tunnel reconnecting after its session was
-  stopped would silently start a new billed VM. Check that the session is still
-  recorded before every (re)connect.
+  `NAME` is not in its state file, and so does a bare `colab ssh` (no `-s`)
+  when the state file holds no session; both go through `colab new`. A tunnel
+  reconnecting after its session was stopped would silently start a new billed
+  VM. Checking the record before starting the CLI is not enough: the CLI reads
+  the state file only once it has started, `colab stop` drops the record last
+  (after shutting the kernel down and releasing the runtime), and `colab
+  sessions` prunes the record of a runtime that ended on its own. Every
+  allocation in the CLI goes through `Client.assign`, so the app's tunnels run
+  the CLI's entry point with that method replaced by a refusal, and run no CLI
+  that lacks it. A stop in the app also closes the session's tunnels first and
+  refuses new ones until it is done.
 - The server accepts ed25519/ecdsa keys only (RSA is rejected). The CLI sends
   the first of `~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`.
 - The tunnel lives with the process that started it; the VM keeps running when
   it ends.
+
+## `colab drivemount`
+
+Read from the CLI's source and Colab's `google.colab.drive`; not yet seen on a
+runtime.
+
+- It runs `drive.mount('<path>')`, with the path written into that Python as
+  given (default `/content/drive`), in a kernel it starts for the call: unlike
+  `colab exec`, it gives `ColabRuntime` no `kernel_id` from the session's record,
+  and disconnecting leaves that kernel running, one more with every call.
+- `drive.mount` asks the frontend for the consent (a `colab_request` of type
+  `dfs_ephemeral`) even when Drive is mounted already, and waits for the answer
+  for its `timeout_ms`: **120 s**, which the CLI leaves as is. Without an answer
+  it carries on and starts DriveFS anyway, without the consent; code sent to that
+  kernel meanwhile waits behind it. An answer with an `error` ends `drive.mount`
+  at once with a `MessageError`. Once answered, it goes on in the kernel whatever
+  becomes of the CLI.
+- The CLI first checks whether the consent is there (a dry run). If not, it
+  prints the consent URL, tries to open a browser and waits for Enter on
+  `/dev/tty`, else on stdin, ignoring what it reads (end of input counts as
+  Enter). Then it hands the consent over and answers the kernel only if that
+  request returned HTTP 200; otherwise it prints "Error propagating" and leaves
+  the kernel waiting.
+- The whole call is limited to 600 s, and it exits **0** even when the mount
+  failed (the traceback goes to stderr), as `colab exec` does. Success prints
+  "Mounted at /content/drive".
+- DriveFS mounts on the mount point itself (`fuse.drive` in the mount table); the
+  user's files are in `MyDrive` under it (Colab's check for an existing mount
+  looks for `My Drive`). The mount point must be empty or missing.
+- Writes reach Drive in the background. `drive.flush_and_unmount()` pushes them
+  and unmounts, with no messages to the frontend.
+- Killed mid-call, the CLI leaves `running` set in its state file, which only
+  `colab status` shows ("BUSY").
 
 ## llama.cpp on the VM
 

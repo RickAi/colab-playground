@@ -79,11 +79,20 @@ pub(super) fn render(
     let hardware = tracked
         .and_then(|t| format::hardware(cx, t.gpu.as_deref(), t.vram_mib))
         .unwrap_or_else(|| runtime.hardware.clone().into());
-    let uptime = match (tracked, now) {
-        (Some(t), Some(now)) => format::duration(
-            cx,
-            now.duration_since(t.spend.started_at).unwrap_or_default(),
-        ),
+    let location = runtime
+        .region
+        .as_deref()
+        .map_or_else(unknown, |r| format::location(cx, r));
+    let started = tracked.map(|t| t.spend.started_at).or_else(|| {
+        runtime
+            .cli_session
+            .as_ref()
+            .and_then(|session| session.created_at)
+    });
+    let uptime = match (started, now) {
+        (Some(started), Some(now)) => {
+            format::duration(cx, now.duration_since(started).unwrap_or_default())
+        }
         _ => unknown(),
     };
     let rate = runtime
@@ -113,6 +122,15 @@ pub(super) fn render(
     if runtime.high_mem {
         badges = badges.child(Badge::new(tr(cx, keys::RUNTIME_HIGH_MEM)));
     }
+    if tracked.is_some_and(|t| t.drive_connected_at.is_some()) {
+        badges = badges.child(tagged(
+            format!("runtime-drive {label}"),
+            div()
+                .id(SharedString::from(format!("drive-{key}")))
+                .tooltip(Tooltip::text(tr(cx, keys::RUNTIME_DRIVE_HINT)))
+                .child(Badge::new(tr(cx, keys::RUNTIME_DRIVE)).tone(Tone::Info)),
+        ));
+    }
     if stopping {
         badges = badges.child(Badge::new(tr(cx, keys::RUNTIME_STOPPING)).tone(Tone::Info));
     }
@@ -137,6 +155,7 @@ pub(super) fn render(
         .flex_wrap()
         .gap_4()
         .child(stat(tr(cx, keys::RUNTIME_HARDWARE), hardware, cx))
+        .child(stat(tr(cx, keys::RUNTIME_LOCATION), location, cx))
         .child(stat(tr(cx, keys::RUNTIME_UPTIME), uptime, cx))
         .child(stat(tr(cx, keys::RUNTIME_RATE), rate, cx))
         .child(stat(tr(cx, keys::RUNTIME_SPEND), spend, cx))

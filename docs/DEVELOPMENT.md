@@ -42,8 +42,17 @@ The code is the source of truth for what the app does.
 5. Merge with **Squash and merge**, the only method the repository allows. The pull request's
    title becomes the commit on `main` and its changelog line, so write it as a conventional commit
    ([Writing commits for the changelog](RELEASING.md#writing-commits-for-the-changelog)). Commits
-   inside the pull request, fix-ups included, never reach the changelog. The branch is deleted
-   after the merge.
+   inside the pull request, fix-ups included, never reach the changelog. Co-authors go on the
+   message's last lines, with any other footer. The message GitHub proposes credits the pull
+   request's commit authors in `Co-authored-by` lines, but a message you write yourself, such as
+   one passed to `gh pr merge --body`, drops them, so copy them in. For someone credited under
+   [CONTRIBUTING.md](../CONTRIBUTING.md#issues) who has no commit in the pull request, add
+   `Co-authored-by: <login> <address>` with the address they asked for, or else their GitHub
+   no-reply address, `<id>+<login>@users.noreply.github.com`, where `<id>` is what
+   `gh api users/<login> --jq .id` prints. An account made before July 18, 2017 may have the older
+   form in
+   [GitHub's email address reference](https://docs.github.com/en/account-and-profile/reference/email-addresses-reference).
+   The branch is deleted after the merge.
 
 ## Automated review comments
 

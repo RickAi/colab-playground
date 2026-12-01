@@ -12,13 +12,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use colab_playground_core::accounts::{Account, AccountId, Helper};
 use colab_playground_core::backend::{
-    Backend, PluginRunEvent, RunTarget, Runtime, RuntimeRef, StopOptions,
+    Backend, PluginRunEvent, PluginRunOutcome, PluginRunSpec, RunTarget, Runtime, RuntimeRef,
+    StopOptions,
 };
 use colab_playground_core::cli::Cli;
+use colab_playground_core::drive::DriveStep;
 use colab_playground_core::guard::GuardPolicy;
 use colab_playground_core::http::NoHttp;
 use colab_playground_core::paths::HostPath;
@@ -28,7 +30,9 @@ use colab_playground_core::real::{RealBackend, RealConfig};
 use colab_playground_core::sessions::{Accelerator, StopReason, WatchdogInfo};
 use colab_playground_core::tunnel::{TunnelEvent, TunnelSpec, TunnelState};
 use colab_playground_core::vm::RunState;
-use colab_playground_core::{CancelToken, Defaults, ErrorKind, Host, ManualClock, Toolchain};
+use colab_playground_core::{
+    CancelToken, Defaults, Error, ErrorKind, Host, ManualClock, Toolchain,
+};
 use serde_json::{Value, json};
 
 struct Fixture {
@@ -61,6 +65,15 @@ fn install(src: &Path, dst: &Path, exec: bool) {
     }
 }
 
+/// The fake CLI interpreter at `python`, with the modules it loads from its own folder.
+fn install_fake_python(fake: &Path, python: &Path) {
+    install(&fake.join("python_shim.py"), python, true);
+    let folder = python.parent().unwrap();
+    for module in ["fake_common.py", "fake_automation.py"] {
+        install(&fake.join(module), &folder.join(module), false);
+    }
+}
+
 fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
@@ -70,13 +83,8 @@ fn fixture() -> Fixture {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     install(&fake.join("colab.py"), &bin.join("colab"), true);
-    install(&fake.join("python_shim.py"), &bin.join("fake-python"), true);
+    install_fake_python(&fake, &bin.join("fake-python"));
     install(&fake.join("ssh.py"), &bin.join("ssh"), true);
-    install(
-        &fake.join("fake_common.py"),
-        &bin.join("fake_common.py"),
-        false,
-    );
     let state = root.join("state");
     let home = root.join("home");
     std::fs::create_dir_all(&state).unwrap();
@@ -130,7 +138,10 @@ impl Fixture {
     fn edit_server(&self, f: impl FnOnce(&mut Value)) {
         let mut v = self.server();
         f(&mut v);
-        std::fs::write(self.state.join("server.json"), v.to_string()).unwrap();
+        // Replaced in one step: a fake call can be reading it (`stop_hold` is polled).
+        let tmp = self.state.join("server.json.edit");
+        std::fs::write(&tmp, v.to_string()).unwrap();
+        std::fs::rename(tmp, self.state.join("server.json")).unwrap();
     }
 
     fn knob(&self, k: &str, v: Value) {
@@ -171,6 +182,50 @@ impl Fixture {
 
     fn history(&self, session: &str) -> String {
         std::fs::read_to_string(self.history_path(session)).unwrap_or_default()
+    }
+
+    /// The arguments of every `cli-sessions` the account helper ran, in order.
+    fn cli_lookups(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.state.join("helper_calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|c| c["op"] == "cli-sessions")
+            .map(|c| serde_json::from_value(c["args"].clone()).unwrap())
+            .collect()
+    }
+
+    /// A runtime on `account` that a user started with the Colab CLI as `name`: its record in the
+    /// CLI's default state file and a `session_created` line at `created`, as the CLI writes them.
+    fn cli_started(&self, account: &str, endpoint: &str, name: &str, created: &str) {
+        self.edit_server(|s| {
+            s["accounts"][account]["assignments"][endpoint] =
+                json!({"accelerator": "T4", "variant": "GPU", "shape": "STANDARD"});
+        });
+        let dir = self.root.join("home/.config/colab-cli");
+        std::fs::create_dir_all(dir.join("history")).unwrap();
+        let state = dir.join("sessions.json");
+        let mut records: Value = std::fs::read_to_string(&state)
+            .map(|t| serde_json::from_str(&t).unwrap())
+            .unwrap_or_else(|_| json!({}));
+        records[name] = json!({
+            "name": name,
+            "token": "cli-proxy-token",
+            "url": format!("https://8080-{endpoint}-b.us-west1.prod.r.colab.dev"),
+            "endpoint": endpoint,
+        });
+        std::fs::write(&state, records.to_string()).unwrap();
+        let event = json!({
+            "timestamp": created,
+            "event_type": "session_created",
+            "endpoint": endpoint,
+            "variant": "GPU",
+            "accelerator": "T4",
+            "machine_shape": "STANDARD",
+        });
+        let mut history = self.history(name);
+        history.push_str(&format!("{event}\n"));
+        std::fs::write(self.history_path(name), history).unwrap();
     }
 
     fn helper(&self) -> Helper {
@@ -340,14 +395,21 @@ fn per_account_state_files_switching_and_cross_account_stop() {
     }
     // Runtimes of every account, managed or not, can be listed and stopped.
     f.edit_server(|s| {
-        s["accounts"]["alice"]["assignments"]["browser-1"] =
-            json!({"accelerator": "L4", "variant": "GPU", "shape": "STANDARD"});
+        s["accounts"]["alice"]["assignments"]["browser-1"] = json!({
+            "accelerator": "L4", "variant": "GPU", "shape": "STANDARD",
+            "proxy_url": "https://8080-browser-1-b.europe-west4.prod.r.colab.dev"
+        });
     });
     let rt = f.b.runtimes(&nc()).unwrap();
     assert!(rt.errors.is_empty(), "{:?}", rt.errors);
     assert_eq!(rt.runtimes.len(), 3);
+    // Each runtime's region comes from its proxy host; the proxy token never leaves the helper.
+    let accounts = [alice.id.as_str().to_owned(), bob.id.as_str().to_owned()];
+    let reply = f.helper().call("assignments", &accounts, &nc()).unwrap();
+    assert!(!reply.to_string().contains("fake-proxy-token"), "{reply}");
     let bobs = rt.runtimes.iter().find(|r| r.id.account == bob.id).unwrap();
     assert!(!bobs.on_active_account && bobs.managed);
+    assert_eq!(bobs.region.as_deref(), Some("us-west1"));
     let err =
         f.b.extend_session(&bobs.id, Duration::from_secs(3600), &nc())
             .unwrap_err();
@@ -362,6 +424,7 @@ fn per_account_state_files_switching_and_cross_account_stop() {
         .find(|r| r.id.endpoint == "browser-1")
         .unwrap();
     assert!(!unmanaged.managed && unmanaged.id.name.is_none());
+    assert_eq!(unmanaged.region.as_deref(), Some("europe-west4"));
     f.b.stop_session(&unmanaged.id, StopOptions::default(), &nc())
         .unwrap();
     assert_eq!(f.assignments("alice").len(), 1);
@@ -515,7 +578,7 @@ fn set_auto_stop_after_cancel_starts_the_watchdog_again() {
     assert_eq!(vm(&f)["running"], false);
 
     let hour = Duration::from_secs(3600);
-    let info = f.b.set_auto_stop(&rt.id, hour, &nc()).unwrap();
+    let info = f.b.set_auto_stop(&rt.id, hour, &nc()).unwrap().watchdog;
     assert!(info.armed && !info.cancelled && info.deadline.is_some());
     assert_eq!(info.idle_timeout, Some(Duration::from_secs(900)));
     let starts = f.watchdog_starts();
@@ -540,7 +603,12 @@ fn set_auto_stop_after_cancel_starts_the_watchdog_again() {
     assert!(rt.auto_stop_at.is_some());
 
     // A running watchdog only gets the new deadline.
-    assert!(f.b.set_auto_stop(&rt.id, 2 * hour, &nc()).unwrap().armed);
+    assert!(
+        f.b.set_auto_stop(&rt.id, 2 * hour, &nc())
+            .unwrap()
+            .watchdog
+            .armed
+    );
     assert_eq!(f.watchdog_starts().len(), 2);
 
     // One that exited without a cancel is started again too.
@@ -553,7 +621,12 @@ fn set_auto_stop_after_cancel_starts_the_watchdog_again() {
             a["watchdog"]["running"] = json!(false);
         }
     });
-    assert!(f.b.set_auto_stop(&rt.id, hour, &nc()).unwrap().armed);
+    assert!(
+        f.b.set_auto_stop(&rt.id, hour, &nc())
+            .unwrap()
+            .watchdog
+            .armed
+    );
     assert_eq!(f.watchdog_starts().len(), 3);
 
     // It cannot be started: the call says the stop is not on the runtime and
@@ -561,7 +634,7 @@ fn set_auto_stop_after_cancel_starts_the_watchdog_again() {
     f.b.cancel_auto_stop(&rt.id, &nc()).unwrap();
     f.knob("watchdog_start_fails", json!(true));
     let half = hour / 2;
-    let info = f.b.set_auto_stop(&rt.id, half, &nc()).unwrap();
+    let info = f.b.set_auto_stop(&rt.id, half, &nc()).unwrap().watchdog;
     assert!(!info.armed && !info.cancelled);
     assert_eq!(info.deadline, None);
     assert_eq!(
@@ -580,7 +653,12 @@ fn set_auto_stop_after_cancel_starts_the_watchdog_again() {
 
     // Once it can start, trying again puts the stop back on the runtime.
     f.knob("watchdog_start_fails", json!(false));
-    assert!(f.b.set_auto_stop(&rt.id, hour, &nc()).unwrap().armed);
+    assert!(
+        f.b.set_auto_stop(&rt.id, hour, &nc())
+            .unwrap()
+            .watchdog
+            .armed
+    );
     assert_eq!(vm(&f)["running"], true);
 }
 
@@ -630,6 +708,90 @@ fn extend_adds_to_the_stop_the_session_has_at_that_moment() {
     assert_eq!(f.watchdog_starts().len(), 2);
 }
 
+/// An extension a program may ask for again and again waits until no more than one
+/// extension's worth is left, and a refused one sends nothing that moves the deadline.
+#[test]
+fn an_extension_when_due_is_refused_without_moving_the_runtimes_deadline() {
+    let f = fixture();
+    f.adopt_alice();
+    let spec = ProvisionSpec::new("due", Accelerator::T4, &Defaults::default());
+    let (tx, _rx) = channel();
+    f.b.provision(spec, tx, &nc()).unwrap();
+    let limit = Defaults::default().max_runtime.unwrap();
+    let deadline_sends = |f: &Fixture| {
+        f.calls()
+            .iter()
+            .filter(|c| {
+                c["argv"].as_array().is_some_and(|argv| {
+                    argv.iter().any(|a| {
+                        a.as_str()
+                            .is_some_and(|a| a.starts_with("CPG_WD_DEADLINE_S="))
+                    })
+                })
+            })
+            .count()
+    };
+    let vm = |f: &Fixture| f.assignments("alice").values().next().unwrap()["watchdog"].clone();
+
+    // A fresh runtime has a little less than one runtime limit left (the fake VM's clock
+    // runs), so it extends once; after that about two limits are left.
+    let (rt, _) = f.listed_watchdog("due");
+    let set = f.b.extend_session_if_due(&rt.id, limit, &nc()).unwrap();
+    assert!(set.watchdog.armed);
+
+    let (rt, wd) = f.listed_watchdog("due");
+    let (sent, on_vm) = (deadline_sends(&f), vm(&f));
+    let error = f.b.extend_session_if_due(&rt.id, limit, &nc()).unwrap_err();
+    assert!(error.is(ErrorKind::ExtensionNotDue), "{error}");
+    assert_eq!(
+        deadline_sends(&f),
+        sent,
+        "nothing was sent to move the deadline"
+    );
+    assert_eq!(vm(&f), on_vm, "the watchdog on the runtime is as it was");
+    assert_eq!(f.watchdog_starts().len(), 1);
+    let (after, wd_after) = f.listed_watchdog("due");
+    assert_eq!(wd_after, wd, "the ledger keeps the watchdog it had");
+    let policy = |rt: &Runtime| rt.tracked.as_ref().map(|t| t.policy.clone());
+    assert_eq!(policy(&after), policy(&rt), "and the runtime limit");
+    assert_eq!(after.auto_stop_at, rt.auto_stop_at);
+
+    // The window's own extension still adds.
+    let set = f.b.extend_session(&rt.id, limit, &nc()).unwrap();
+    assert!(set.watchdog.armed);
+    assert!(deadline_sends(&f) > sent);
+}
+
+/// An auto-stop a program may ask for again and again is set only where none is ahead, and a
+/// refused one sends nothing that moves the deadline.
+#[test]
+fn an_auto_stop_if_none_is_refused_without_moving_the_runtimes_deadline() {
+    let f = fixture();
+    f.adopt_alice();
+    let spec = ProvisionSpec::new("none", Accelerator::T4, &Defaults::default());
+    let (tx, _rx) = channel();
+    f.b.provision(spec, tx, &nc()).unwrap();
+    let limit = Defaults::default().max_runtime.unwrap();
+    let vm = |f: &Fixture| f.assignments("alice").values().next().unwrap()["watchdog"].clone();
+
+    let (rt, wd) = f.listed_watchdog("none");
+    let on_vm = vm(&f);
+    let error = f.b.set_auto_stop_if_none(&rt.id, limit, &nc()).unwrap_err();
+    assert!(error.is(ErrorKind::HasAutoStop), "{error}");
+    assert_eq!(vm(&f), on_vm, "the watchdog on the runtime is as it was");
+    let (after, wd_after) = f.listed_watchdog("none");
+    assert_eq!(wd_after, wd, "the ledger keeps the watchdog it had");
+    assert_eq!(after.auto_stop_at, rt.auto_stop_at);
+
+    // Once it is cancelled, there is none to keep.
+    f.b.cancel_auto_stop(&rt.id, &nc()).unwrap();
+    let set = f.b.set_auto_stop_if_none(&rt.id, limit, &nc()).unwrap();
+    assert!(set.watchdog.armed);
+    assert_eq!(set.runtime, limit);
+    let error = f.b.set_auto_stop_if_none(&rt.id, limit, &nc()).unwrap_err();
+    assert!(error.is(ErrorKind::HasAutoStop), "{error}");
+}
+
 #[test]
 fn staged_plugin_copies_do_not_outlive_their_preview() {
     let mut f = fixture();
@@ -670,7 +832,9 @@ fn staged_plugin_copies_do_not_outlive_their_preview() {
     let preview = f.b.inspect_plugin_folder(&src).unwrap();
     f.b.install_plugin(&preview).unwrap();
     assert!(staged().is_empty());
-    assert!(f.b.plugins().iter().any(|p| p.manifest.id == "demo"));
+    let listed = f.b.plugins().unwrap();
+    assert!(listed.plugins.iter().any(|p| p.manifest.id == "demo"));
+    assert!(listed.failed.is_empty());
 }
 
 #[test]
@@ -874,6 +1038,501 @@ fn plugin_run_cancelled_while_its_last_log_lines_are_read_ends_as_cancelled() {
     );
 }
 
+/// The template's run of the bundled plugin on a fresh runtime, with `api_key` when given.
+fn llama_run(
+    f: &Fixture,
+    api_key: Option<&str>,
+) -> colab_playground_core::backend::PluginRunOutcome {
+    let mut spec = f.b.plugin_run_template("llama-cpp").unwrap();
+    spec.inputs.insert(
+        "repo".into(),
+        InputValue::Text("unsloth/Qwen3-0.6B-GGUF".into()),
+    );
+    if let Some(key) = api_key {
+        spec.inputs
+            .insert("api_key".into(), InputValue::Text(key.into()));
+    }
+    let (tx, _rx) = channel();
+    f.b.run_plugin(spec, tx, &nc()).unwrap()
+}
+
+/// The app was closed while the run's runtime kept running, and started again.
+fn restart_and_find(f: &mut Fixture, session: &str) -> Runtime {
+    f.b = RealBackend::new(f.cfg.clone()).unwrap();
+    f.b.runtimes(&nc())
+        .unwrap()
+        .runtimes
+        .into_iter()
+        .find(|r| r.id.name.as_deref() == Some(session))
+        .expect("the run's runtime is listed")
+}
+
+#[test]
+fn a_run_started_before_a_restart_is_followed_again() {
+    let mut f = fixture();
+    f.adopt_alice();
+    let out = llama_run(&f, None);
+    let runtime = restart_and_find(&mut f, &out.session);
+    let record = runtime
+        .tracked
+        .as_ref()
+        .and_then(|t| t.run.clone())
+        .expect("the run is recorded on its session");
+    assert_eq!(record.run_id, out.run_id);
+    assert_eq!(record.endpoints, out.endpoints);
+    assert!(record.provisioned && record.stop_on_failure && !record.secrets);
+
+    let (tx, rx) = channel();
+    let again = f.b.reattach_run(&runtime.id, tx, &nc()).unwrap();
+    assert_eq!(
+        (again.run_id.as_str(), again.status.state),
+        (out.run_id.as_str(), RunState::Ready)
+    );
+    assert_eq!(again.endpoints, out.endpoints);
+    let lines: Vec<String> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            PluginRunEvent::Log { lines } => Some(lines),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("poll 0 (debug secret=)"),
+        "the log is shown from its start: {lines:?}"
+    );
+    assert_eq!(lines.len(), 6, "{lines:?}");
+
+    // The run failed while the app was closed again: the runtime started for it is stopped,
+    // as it would have been with the app open, and the run is no longer recorded.
+    f.knob("plugin_fail_stage", json!("download"));
+    let runtime = restart_and_find(&mut f, &out.session);
+    let (tx, _rx) = channel();
+    let err = f.b.reattach_run(&runtime.id, tx, &nc()).unwrap_err();
+    assert!(err.is(ErrorKind::PluginRunFailed), "{err:?}");
+    assert!(
+        f.assignments("alice").is_empty(),
+        "the runtime started for the run is stopped"
+    );
+    let (tx, _rx) = channel();
+    let err = f.b.reattach_run(&runtime.id, tx, &nc()).unwrap_err();
+    assert!(
+        err.is(ErrorKind::InvalidInput),
+        "nothing left to follow: {err:?}"
+    );
+}
+
+#[test]
+fn a_followed_run_with_secrets_shows_nothing_it_wrote_once_the_kernel_lost_them() {
+    let mut f = fixture();
+    f.adopt_alice();
+    let out = llama_run(&f, Some("sk-SECRET456"));
+    f.knob("kernel_restarted", json!(true));
+    let runtime = restart_and_find(&mut f, &out.session);
+    assert!(
+        runtime
+            .tracked
+            .as_ref()
+            .and_then(|t| t.run.as_ref())
+            .is_some_and(|r| r.secrets)
+    );
+    let (tx, rx) = channel();
+    let again = f.b.reattach_run(&runtime.id, tx, &nc()).unwrap();
+    assert_eq!(again.status.state, RunState::Ready);
+    let events: Vec<PluginRunEvent> = rx.try_iter().collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PluginRunEvent::Log { .. })),
+        "{events:?}"
+    );
+    let withheld = events
+        .iter()
+        .filter(|e| matches!(e, PluginRunEvent::LogWithheld { path } if path.ends_with("/run.log")))
+        .count();
+    assert_eq!(withheld, 1, "said once: {events:?}");
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains("sk-SECRET456")
+            && !f.history(&out.session).contains("sk-SECRET456")
+    );
+}
+
+const DRIVE_PLUGIN: &str = "api = 1\nid = \"drive-demo\"\nversion = \"0.1.0\"\nneeds = [\"drive\"]\n\
+                            [name]\nen = \"Drive demo\"\n[run]\nscript = \"main.py\"\n";
+const DRIVE_FOLDER: &str = "/content/drive/MyDrive";
+
+impl Fixture {
+    fn install_drive_plugin(&self) {
+        let src = self.root.join("drive-plugin");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.toml"), DRIVE_PLUGIN).unwrap();
+        std::fs::write(src.join("main.py"), "print('hi')\n").unwrap();
+        let preview = self.b.inspect_plugin_folder(&src).unwrap();
+        self.b.install_plugin(&preview).unwrap();
+    }
+
+    fn drive_run(&self, connect: bool, target: Option<&str>) -> PluginRunSpec {
+        let mut spec = self.b.plugin_run_template("drive-demo").unwrap();
+        spec.drive = connect;
+        if let Some(name) = target {
+            spec.target = RunTarget::Existing { name: name.into() };
+        }
+        spec
+    }
+
+    /// The argv of every `colab drivemount`.
+    fn drivemounts(&self) -> Vec<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .filter_map(|c| serde_json::from_value::<Vec<String>>(c["argv"].clone()).ok())
+            .filter(|argv| argv.iter().any(|a| a == "drivemount"))
+            .collect()
+    }
+
+    /// What the fake keeps about the Drive of `session`'s runtime.
+    fn drive_record(&self, session: &str) -> Value {
+        let (_, a) = self
+            .assignments("alice")
+            .into_iter()
+            .find(|(_, a)| a["session"] == session)
+            .unwrap();
+        a["drive"].clone()
+    }
+
+    /// What the kernel of `session`'s runtime was answered each time it asked for the consent.
+    fn drive_answers(&self, session: &str) -> Value {
+        self.drive_record(session)["answers"].clone()
+    }
+
+    /// The kernel each Drive mount on `session`'s runtime ran in; `null` for one the CLI started.
+    fn drive_kernels(&self, session: &str) -> Value {
+        self.drive_record(session)["kernels"].clone()
+    }
+
+    /// The kernel `colab exec` recorded for `session` in `account`'s CLI state file.
+    fn recorded_kernel(&self, account: &AccountId, session: &str) -> Value {
+        let state = std::fs::read_to_string(self.state_file(account)).unwrap();
+        serde_json::from_str::<Value>(&state).unwrap()[session]["kernel_id"].clone()
+    }
+
+    /// Whether the ledger has Drive connected to `session`'s runtime.
+    fn drive_on_record(&self, session: &str) -> bool {
+        self.b.runtimes(&nc()).unwrap().runtimes.iter().any(|r| {
+            r.id.name.as_deref() == Some(session)
+                && r.tracked
+                    .as_ref()
+                    .is_some_and(|t| t.drive_connected_at.is_some())
+        })
+    }
+}
+
+/// Runs `spec`, calling `on_consent` with the count, account and session each time it shows a
+/// Google Drive consent page; returns its result and events.
+fn run_answering(
+    f: &Fixture,
+    spec: PluginRunSpec,
+    cancel: &CancelToken,
+    mut on_consent: impl FnMut(usize, &AccountId, &str),
+) -> (
+    colab_playground_core::Result<PluginRunOutcome>,
+    Vec<PluginRunEvent>,
+) {
+    let (tx, rx) = channel();
+    let (b, token) = (f.b.clone(), cancel.clone());
+    let run = std::thread::spawn(move || b.run_plugin(spec, tx, &token));
+    let mut events = Vec::new();
+    let mut consents = 0;
+    // Ends when the run does, which drops its sender.
+    for event in rx {
+        if let PluginRunEvent::Drive {
+            account,
+            session,
+            step: DriveStep::Consent { .. },
+        } = &event
+        {
+            consents += 1;
+            on_consent(consents, account, session.as_str());
+        }
+        events.push(event);
+    }
+    (run.join().unwrap(), events)
+}
+
+fn no_runs(f: &Fixture) -> bool {
+    f.server()["runs"]
+        .as_object()
+        .is_none_or(|runs| runs.is_empty())
+}
+
+fn drive_steps(events: &[PluginRunEvent]) -> Vec<DriveStep> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            PluginRunEvent::Drive { step, .. } => Some(step.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn consent_page() -> DriveStep {
+    DriveStep::Consent {
+        url: "https://accounts.google.com/o/oauth2/auth?client_id=fake-drive&scope=drive".into(),
+    }
+}
+
+fn connected() -> DriveStep {
+    DriveStep::Connected {
+        folder: DRIVE_FOLDER.into(),
+    }
+}
+
+#[test]
+fn drive_is_connected_once_the_user_allows_access_and_its_folder_reaches_the_script() {
+    let f = fixture();
+    let alice = f.adopt_alice();
+    f.install_drive_plugin();
+    let (result, events) = run_answering(&f, f.drive_run(true, None), &nc(), |_, account, s| {
+        assert_eq!(account, &alice.id);
+        // Allowed in the browser, then said so in the app.
+        f.knob("drive_consent", json!(true));
+        f.b.confirm_drive_access(account, s).unwrap();
+    });
+    let out = result.unwrap();
+    assert_eq!(out.status.state, RunState::Ready);
+    use DriveStep::Connecting;
+    assert_eq!(
+        drive_steps(&events),
+        [Connecting, consent_page(), Connecting, connected()]
+    );
+    let run = &f.server()["runs"][&out.run_id];
+    assert_eq!(run["env"]["PLUGIN_DRIVE_DIR"], DRIVE_FOLDER);
+    assert_eq!(f.drive_answers(&out.session), json!(["ok"]));
+    let state = f.state_file(&alice.id).to_string_lossy().into_owned();
+    assert_eq!(
+        f.drivemounts(),
+        [vec![
+            "--config".to_owned(),
+            state,
+            "drivemount".into(),
+            "-s".into(),
+            out.session.clone()
+        ]],
+        "the CLI ran once, with the account's own state file"
+    );
+    assert!(
+        f.b.confirm_drive_access(&alice.id, &out.session).is_err(),
+        "nothing waits now"
+    );
+    let listed = f.b.runtimes(&nc()).unwrap();
+    let runtime = listed
+        .runtimes
+        .iter()
+        .find(|r| r.id.name.as_deref() == Some(out.session.as_str()))
+        .unwrap();
+    assert!(
+        runtime
+            .tracked
+            .as_ref()
+            .unwrap()
+            .drive_connected_at
+            .is_some()
+    );
+
+    // On the same runtime Drive is found connected: no consent page, no `drivemount`.
+    let (result, events) = run_answering(
+        &f,
+        f.drive_run(true, Some(&out.session)),
+        &nc(),
+        |_, _, _| panic!("asked again"),
+    );
+    let again = result.unwrap();
+    assert_eq!(drive_steps(&events), [Connecting, connected()]);
+    assert_eq!(
+        f.server()["runs"][&again.run_id]["env"]["PLUGIN_DRIVE_DIR"],
+        DRIVE_FOLDER
+    );
+    assert_eq!(f.drivemounts().len(), 1);
+
+    // Without the switch it is neither connected nor passed on.
+    let (result, events) = run_answering(&f, f.drive_run(false, None), &nc(), |_, _, _| {
+        panic!("asked")
+    });
+    let plain = result.unwrap();
+    assert!(drive_steps(&events).is_empty());
+    assert!(
+        f.server()["runs"][&plain.run_id]["env"]
+            .get("PLUGIN_DRIVE_DIR")
+            .is_none()
+    );
+    assert_eq!(f.drivemounts().len(), 1);
+}
+
+#[test]
+fn a_consent_colab_did_not_get_is_asked_for_again_without_keeping_the_kernel_waiting() {
+    let f = fixture();
+    let alice = f.adopt_alice();
+    f.install_drive_plugin();
+    let (result, events) = run_answering(&f, f.drive_run(true, None), &nc(), |n, account, s| {
+        // The first time the user says so before allowing access.
+        if n == 2 {
+            f.knob("drive_consent", json!(true));
+        }
+        f.b.confirm_drive_access(account, s).unwrap();
+    });
+    let out = result.unwrap();
+    use DriveStep::{Connecting, Missed};
+    assert_eq!(
+        drive_steps(&events),
+        [
+            Connecting,
+            consent_page(),
+            Connecting,
+            Missed,
+            Connecting,
+            consent_page(),
+            Connecting,
+            connected()
+        ]
+    );
+    // The CLI left the kernel without an answer the first time; the wrapper answered no.
+    assert_eq!(f.drive_answers(&out.session), json!(["error", "ok"]));
+    // Both tries ran in the kernel `colab exec` uses, which leaves no kernel behind.
+    let kernel = f.recorded_kernel(&alice.id, &out.session);
+    assert!(kernel.is_string(), "{kernel}");
+    assert_eq!(f.drive_kernels(&out.session), json!([kernel, kernel]));
+    assert_eq!(
+        f.server()["runs"][&out.run_id]["env"]["PLUGIN_DRIVE_DIR"],
+        DRIVE_FOLDER
+    );
+}
+
+#[test]
+fn a_run_stopped_once_colab_has_the_consent_leaves_drive_on_record() {
+    let f = fixture();
+    f.adopt_alice();
+    f.install_drive_plugin();
+    f.provision("drv1", Accelerator::None);
+    // Allowed before, so no page; the mount then takes its time.
+    f.knob("drive_consent", json!(true));
+    f.knob("drive_mount_hold", json!(true));
+    let cancel = CancelToken::new();
+    let (tx, _rx) = channel();
+    let (b, token) = (f.b.clone(), cancel.clone());
+    let spec = f.drive_run(true, Some("drv1"));
+    let run = std::thread::spawn(move || b.run_plugin(spec, tx, &token));
+    // On record while the mount still runs.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f.drive_on_record("drv1") {
+        assert!(Instant::now() < deadline, "Drive never went on record");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    cancel.cancel();
+    let error = run.join().unwrap().unwrap_err();
+    f.knob("drive_mount_hold", json!(false));
+    assert!(error.is(ErrorKind::Cancelled), "{error:?}");
+    assert!(f.drive_on_record("drv1"), "the runtime keeps the consent");
+    assert!(no_runs(&f), "the script never started");
+    assert_eq!(
+        f.assignments("alice").len(),
+        1,
+        "a runtime the run did not start stays"
+    );
+}
+
+#[test]
+fn a_run_stopped_during_the_hand_over_lets_the_cli_answer_the_kernel() {
+    let f = fixture();
+    f.adopt_alice();
+    f.install_drive_plugin();
+    f.provision("drv1", Accelerator::None);
+    // Allowed before, so the CLI hands the consent over without a page, and takes its time.
+    f.knob("drive_consent", json!(true));
+    f.knob("drive_handover_hold", json!(true));
+    let cancel = CancelToken::new();
+    let (tx, _rx) = channel();
+    let (b, token) = (f.b.clone(), cancel.clone());
+    let spec = f.drive_run(true, Some("drv1"));
+    let run = std::thread::spawn(move || b.run_plugin(spec, tx, &token));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while f.server()["drive_handover_held"] != json!(true) {
+        assert!(Instant::now() < deadline, "the hand-over never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    cancel.cancel();
+    // Time for the stop to land while the hand-over is held.
+    std::thread::sleep(Duration::from_millis(500));
+    f.knob("drive_handover_hold", json!(false));
+    let error = run.join().unwrap().unwrap_err();
+    assert!(error.is(ErrorKind::Cancelled), "{error:?}");
+    assert_eq!(
+        f.server()["drive_handover_resumed"],
+        json!(true),
+        "ended at once, the CLI would leave the kernel without an answer"
+    );
+    assert!(f.drive_on_record("drv1"), "Colab has the consent");
+    assert!(no_runs(&f), "the script never started");
+    assert_eq!(
+        f.assignments("alice").len(),
+        1,
+        "a runtime the run did not start stays"
+    );
+}
+
+#[test]
+fn cancelling_at_the_consent_page_answers_the_kernel_and_gives_back_a_new_runtime() {
+    let f = fixture();
+    f.adopt_alice();
+    f.install_drive_plugin();
+    f.provision("drv1", Accelerator::None);
+    let cancel = CancelToken::new();
+    let (result, _) = run_answering(&f, f.drive_run(true, Some("drv1")), &cancel, |_, _, _| {
+        cancel.cancel();
+    });
+    assert!(result.unwrap_err().is(ErrorKind::Cancelled));
+    assert_eq!(
+        f.drive_answers("drv1"),
+        json!(["error"]),
+        "the kernel waits no more"
+    );
+    assert!(no_runs(&f), "the script never started");
+    assert!(!f.drive_on_record("drv1"), "Colab never got the consent");
+    assert_eq!(
+        f.assignments("alice").len(),
+        1,
+        "a runtime the run did not start stays"
+    );
+
+    let cancel = CancelToken::new();
+    let (result, _) = run_answering(&f, f.drive_run(true, None), &cancel, |_, _, _| {
+        cancel.cancel();
+    });
+    assert!(result.unwrap_err().is(ErrorKind::Cancelled));
+    assert_eq!(
+        f.assignments("alice").len(),
+        1,
+        "the runtime started for the run is stopped"
+    );
+}
+
+#[test]
+fn a_cli_the_drive_wrapper_cannot_take_over_is_reported_not_run() {
+    let f = fixture();
+    f.adopt_alice();
+    f.install_drive_plugin();
+    f.provision("drv1", Accelerator::None);
+    f.knob("cli_api_broken", json!(true));
+    let (result, _) = run_answering(&f, f.drive_run(true, Some("drv1")), &nc(), |_, _, _| {
+        panic!("no consent page")
+    });
+    let error = result.unwrap_err();
+    assert!(error.is(ErrorKind::UnsupportedCliVersion), "{error}");
+    assert!(f.drivemounts().is_empty(), "the CLI never got to run");
+    assert!(no_runs(&f));
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
@@ -991,15 +1650,20 @@ fn tunnel_uses_per_account_proxy_command_and_never_auto_creates() {
         "tunnel never came up"
     );
     let calls = std::fs::read_to_string(f.state.join("ssh_calls.jsonl")).unwrap();
-    let expected = format!(
-        "ProxyCommand={} --config {} ssh --proxy-mode -s tun1",
-        f.cfg.toolchain.as_ref().unwrap().colab,
+    let proxy = calls
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Vec<String>>(l).ok())
+        .flatten()
+        .find_map(|a| a.strip_prefix("ProxyCommand=").map(str::to_owned))
+        .unwrap_or_else(|| panic!("{calls}"));
+    // The CLI's interpreter runs the guard (its base64 in between), which runs the CLI.
+    let python = &f.cfg.toolchain.as_ref().unwrap().helper_python;
+    assert!(proxy.starts_with(&format!("{python} -P -c ")), "{proxy}");
+    let tail = format!(
+        " --config {} ssh --proxy-mode -s tun1",
         f.state_file(&alice.id).display()
     );
-    assert!(
-        calls.contains(&serde_json::to_string(&expected).unwrap()),
-        "{calls}"
-    );
+    assert!(proxy.ends_with(&tail), "{proxy}");
     assert!(calls.contains(&format!("\"127.0.0.1:{port}:127.0.0.1:8000\"")));
     f.b.close_tunnel(id).unwrap();
     assert!(f.b.tunnels().is_empty());
@@ -1031,6 +1695,143 @@ fn tunnel_uses_per_account_proxy_command_and_never_auto_creates() {
         "a runtime was auto-created"
     );
     assert!(f.assignments("alice").is_empty());
+}
+
+/// `colab stop` drops the session's record only at its end, so a forward started during a stop
+/// could pass its check and then have `--proxy-mode` create a runtime under the name.
+#[test]
+fn a_forward_asked_for_while_its_session_stops_is_refused_and_creates_nothing() {
+    let f = fixture();
+    let alice = f.adopt_alice();
+    f.provision("race", Accelerator::T4);
+    let target = f.b.runtimes(&nc()).unwrap().runtimes[0].id.clone();
+    let spec = TunnelSpec {
+        account: alice.id.clone(),
+        session: "race".into(),
+        local_port: free_port(),
+        remote_port: 8000,
+        health_path: None,
+    };
+    // Read without `calls()`: the fake can be appending a line meanwhile.
+    let stops = || {
+        std::fs::read_to_string(f.state.join("calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|c| {
+                c["argv"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("stop")))
+            })
+            .count()
+    };
+    let stops_before = stops();
+    f.knob("stop_hold", json!(true));
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| f.b.stop_session(&target, StopOptions::default(), &nc()));
+        let end = Instant::now() + Duration::from_secs(30);
+        while stops() == stops_before && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(stops() > stops_before, "`colab stop` never started");
+        let (tx, _rx) = channel();
+        let opened = f.b.open_tunnel(spec, tx);
+        f.knob("stop_hold", json!(false));
+        stopping.join().unwrap().unwrap();
+        match opened {
+            Err(error) => assert!(error.is(ErrorKind::SessionGone), "{error}"),
+            Ok(id) => panic!("forward {id:?} opened while its session was being stopped"),
+        }
+    });
+    assert!(f.b.tunnels().is_empty());
+    assert!(
+        f.server().get("autocreated").is_none(),
+        "a runtime was auto-created"
+    );
+    assert!(f.assignments("alice").is_empty());
+}
+
+/// Opens a forward to `session` of `account` and returns the error it fails with.
+fn forward_failure(f: &Fixture, account: &AccountId, session: &str) -> Error {
+    let (tx, rx) = channel();
+    let spec = TunnelSpec {
+        account: account.clone(),
+        session: session.into(),
+        local_port: free_port(),
+        remote_port: 8000,
+        health_path: None,
+    };
+    f.b.open_tunnel(spec, tx).unwrap();
+    let failed = wait_for(&rx, 30, |e| {
+        matches!(
+            e,
+            TunnelEvent::State {
+                state: TunnelState::Failed { .. },
+                ..
+            }
+        )
+    });
+    match failed {
+        Some(TunnelEvent::State {
+            state: TunnelState::Failed { error },
+            ..
+        }) => error,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The tunnel checks the record before it starts the CLI, which reads the state file only later.
+/// A record pruned in between (as `colab sessions` on the account can do to a runtime that ended)
+/// must not have `--proxy-mode` create a runtime under the name.
+#[test]
+fn a_record_pruned_after_the_tunnels_check_creates_no_runtime() {
+    let f = fixture();
+    let alice = f.adopt_alice();
+    f.provision("pruned", Accelerator::T4);
+    f.knob("proxy_record_pruned", json!(true));
+    let error = forward_failure(&f, &alice.id, "pruned");
+    assert!(error.is(ErrorKind::SessionGone), "{error}");
+    assert!(
+        error.detail.contains("refused to create a runtime"),
+        "{error:?}"
+    );
+    assert!(
+        f.server().get("autocreated").is_none(),
+        "a runtime was auto-created"
+    );
+    assert_eq!(
+        f.assignments("alice").len(),
+        1,
+        "{:?}",
+        f.assignments("alice")
+    );
+}
+
+/// A CLI without the `Client.assign` the guard takes away is not run at all, rather than run
+/// unguarded.
+#[test]
+fn a_cli_the_proxy_guard_cannot_disarm_is_not_run() {
+    let f = fixture();
+    let alice = f.adopt_alice();
+    f.provision("odd", Accelerator::T4);
+    let ran = || {
+        f.calls()
+            .iter()
+            .filter(|c| {
+                c["argv"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("ssh")))
+            })
+            .count()
+    };
+    f.knob("cli_api_broken", json!(true));
+    let error = forward_failure(&f, &alice.id, "odd");
+    f.knob("cli_api_broken", json!(false));
+    assert!(error.is(ErrorKind::UnsupportedCliVersion), "{error}");
+    assert!(error.detail.contains("unsupported colab CLI"), "{error:?}");
+    assert_eq!(ran(), 0, "the CLI ran");
+    assert!(f.server().get("autocreated").is_none());
+    assert_eq!(f.assignments("alice").len(), 1);
 }
 
 #[test]
@@ -1902,12 +2703,7 @@ fn probe_uses_configured_colab_path_instead_of_path_binary() {
         .join("tests")
         .join("fake");
     let custom_py = custom.join("python");
-    install(&fake.join("python_shim.py"), &custom_py, true);
-    install(
-        &fake.join("fake_common.py"),
-        &custom.join("fake_common.py"),
-        false,
-    );
+    install_fake_python(&fake, &custom_py);
     let custom_colab = custom.join("colab");
     std::fs::write(
         &custom_colab,
@@ -1951,4 +2747,372 @@ fn probe_blames_the_configured_path_when_nothing_runs_there() {
     // `NotInstalled` would make the checklist offer an install that cannot help.
     let error = backend.probe(&nc()).unwrap_err();
     assert!(error.is(ErrorKind::InvalidInput), "{error}");
+}
+
+#[test]
+fn a_runtime_started_with_the_cli_is_listed_by_its_name_there_since_it_was_ready() {
+    let f = fixture();
+    f.adopt_alice();
+    // Half an hour before the fixed clock (2026-01-01T00:00:00Z), after an older session of
+    // the same name on another runtime.
+    f.cli_started("alice", "old-1", "finetune", "2025-12-30T09:00:00+00:00");
+    f.edit_server(|s| {
+        s["accounts"]["alice"]["assignments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("old-1");
+    });
+    f.cli_started(
+        "alice",
+        "cli-1",
+        "finetune",
+        "2025-12-31T23:30:00.250000+00:00",
+    );
+    f.edit_server(|s| {
+        s["accounts"]["alice"]["assignments"]["browser-1"] =
+            json!({"accelerator": "L4", "variant": "GPU", "shape": "STANDARD"});
+    });
+    let rt = f.b.runtimes(&nc()).unwrap();
+    assert!(rt.errors.is_empty(), "{:?}", rt.errors);
+    let cli = rt
+        .runtimes
+        .iter()
+        .find(|r| r.id.endpoint == "cli-1")
+        .unwrap();
+    assert!(!cli.managed && cli.id.name.is_none());
+    let session = cli.cli_session.as_ref().unwrap();
+    assert_eq!(session.name, "finetune");
+    assert_eq!(
+        session.created_at,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs_f64(1_767_223_800.25))
+    );
+    let browser = rt
+        .runtimes
+        .iter()
+        .find(|r| r.id.endpoint == "browser-1")
+        .unwrap();
+    assert_eq!(browser.cli_session, None);
+    // The tokens in the CLI's state file stay in the helper.
+    let reply = f
+        .helper()
+        .call("cli-sessions", &["cli-1".to_owned()], &nc())
+        .unwrap();
+    assert!(reply.to_string().contains("finetune"), "{reply}");
+    assert!(!reply.to_string().contains("cli-proxy-token"), "{reply}");
+    // The name is the CLI's: a stop goes by endpoint, as for any runtime opened elsewhere.
+    f.b.stop_session(&cli.id, StopOptions::default(), &nc())
+        .unwrap();
+    assert!(!f.assignments("alice").contains_key("cli-1"));
+}
+
+#[test]
+fn only_the_listing_looks_runtimes_up_in_the_cli_and_once_each() {
+    let f = fixture();
+    f.adopt_alice();
+    f.provision("mine", Accelerator::T4);
+    f.cli_started("alice", "cli-1", "finetune", "2025-12-31T23:30:00+00:00");
+    let rt = f.b.runtimes(&nc()).unwrap();
+    assert_eq!(
+        f.cli_lookups(),
+        [["cli-1"]],
+        "the runtime without a name only"
+    );
+    f.b.runtimes(&nc()).unwrap();
+    assert_eq!(f.cli_lookups().len(), 1, "found, kept");
+    f.b.guard_poll(&nc()).unwrap();
+    f.b.refresh_usage(&[], &nc()).unwrap();
+    let mine = rt
+        .runtimes
+        .iter()
+        .find(|r| r.id.name.as_deref() == Some("mine"))
+        .unwrap();
+    f.b.stop_session(&mine.id, StopOptions::default(), &nc())
+        .unwrap();
+    assert_eq!(
+        f.cli_lookups().len(),
+        1,
+        "guard, usage and stop never look up"
+    );
+}
+
+#[test]
+fn a_failed_cli_lookup_leaves_the_listing_and_is_tried_again_a_minute_later() {
+    let mut f = fixture();
+    let clock = Arc::new(ManualClock::fixed());
+    f.cfg.clock = clock.clone();
+    f.b = RealBackend::new(f.cfg.clone()).unwrap();
+    f.adopt_alice();
+    f.cli_started("alice", "cli-1", "finetune", "2025-12-31T23:30:00+00:00");
+    f.knob("helper_fails", json!(["cli-sessions"]));
+    let listed = |f: &Fixture| {
+        let rt = f.b.runtimes(&nc()).unwrap();
+        assert!(rt.errors.is_empty(), "{:?}", rt.errors);
+        rt.runtimes
+            .into_iter()
+            .find(|r| r.id.endpoint == "cli-1")
+            .unwrap()
+    };
+    assert_eq!(listed(&f).cli_session, None);
+    f.knob("helper_fails", json!([]));
+    assert_eq!(listed(&f).cli_session, None, "not again within a minute");
+    clock.advance(Duration::from_secs(60));
+    assert_eq!(listed(&f).cli_session.unwrap().name, "finetune");
+    assert_eq!(f.cli_lookups().len(), 2);
+}
+
+#[test]
+fn a_runtime_the_cli_started_before_its_account_was_adopted_runs_since_it_was_ready() {
+    let f = fixture();
+    // Adopting copies the CLI's default state file into the account's: the runtime arrives with
+    // a name, but this app did not start it. The CLI takes any string as a name.
+    f.cli_started(
+        "alice",
+        "cli-1",
+        "training run",
+        "2025-12-31T23:30:00+00:00",
+    );
+    f.adopt_alice();
+    let rt = f.b.runtimes(&nc()).unwrap();
+    let cli = rt
+        .runtimes
+        .iter()
+        .find(|r| r.id.endpoint == "cli-1")
+        .unwrap();
+    assert!(!cli.managed);
+    assert_eq!(cli.id.name.as_deref(), Some("training run"));
+    assert_eq!(
+        cli.cli_session.as_ref().and_then(|s| s.created_at),
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_223_800))
+    );
+}
+
+// ---- code run on a runtime. The fake runs these snippets for real, in a folder that stands
+// for the runtime's, so the code is a process on this computer. Linux only, as the runtime: the
+// snippets read `/proc`.
+
+#[cfg(target_os = "linux")]
+fn listed_ref(f: &Fixture, name: &str) -> RuntimeRef {
+    f.b.runtimes(&nc())
+        .unwrap()
+        .runtimes
+        .into_iter()
+        .find(|r| r.id.name.as_deref() == Some(name))
+        .expect("listed")
+        .id
+}
+
+/// Polls `run` until it has ended and all of its output is read; the output and the last poll.
+#[cfg(target_os = "linux")]
+fn run_to_end(
+    f: &Fixture,
+    run: &colab_playground_core::backend::CodeRun,
+) -> (String, colab_playground_core::backend::CodePoll) {
+    let (mut output, mut offset) = (String::new(), 0);
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let poll = f.b.poll_code(run, offset, &nc()).unwrap();
+        output.push_str(&poll.output);
+        offset = poll.offset;
+        if !poll.running && poll.offset >= poll.size {
+            return (output, poll);
+        }
+        assert!(Instant::now() < end, "still running: {output}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether process `pid` still runs (a zombie does not).
+#[cfg(target_os = "linux")]
+fn process_runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        let state = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start());
+        !matches!(
+            state.and_then(|rest| rest.chars().next()),
+            Some('Z' | 'X') | None
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn code_runs_on_its_own_and_ends_with_its_exit_code() {
+    use colab_playground_core::backend::CodeLanguage;
+    let f = fixture();
+    f.adopt_alice();
+    f.provision("box", Accelerator::None);
+    let target = listed_ref(&f, "box");
+
+    let code =
+        "import os, sys\nprint('in', os.getcwd())\nprint('oops', file=sys.stderr)\nsys.exit(3)\n";
+    let run =
+        f.b.start_code(&target, CodeLanguage::Python, code, &nc())
+            .unwrap();
+    assert!(run.dir.ends_with(&format!("/code/{}", run.id)), "{run:?}");
+    assert_eq!(run.session, "box");
+    let (output, last) = run_to_end(&f, &run);
+    assert_eq!(last.exit_code, Some(3));
+    let content = f.state.join("vm").join(&target.endpoint).join("content");
+    assert_eq!(
+        output,
+        format!("in {}\noops\n", content.display()),
+        "both streams, in Colab's folder"
+    );
+
+    let bash = "echo \"$CPG_RUN_ID-$CPG_FAKE_STATE\"\nprintf 'é%.0s' 1 2 3\n";
+    let run =
+        f.b.start_code(&target, CodeLanguage::Bash, bash, &nc())
+            .unwrap();
+    let (output, last) = run_to_end(&f, &run);
+    assert_eq!(last.exit_code, Some(0));
+    assert_eq!(output, "-\nééé", "no CPG_ variables reach it");
+
+    // What started it is in the CLI's history (the code base64-encoded), its output there only
+    // as far as a poll printed it.
+    assert!(f.history("box").contains("/code/"));
+
+    f.b.stop_session(&target, StopOptions::default(), &nc())
+        .unwrap();
+    assert!(
+        f.b.poll_code(&run, 0, &nc())
+            .unwrap_err()
+            .is(ErrorKind::SessionGone)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_poll_reads_a_short_part_and_skips_what_it_cannot_catch_up_with() {
+    use colab_playground_core::backend::CodeLanguage;
+    use colab_playground_core::vm::CODE_BACKLOG;
+    let f = fixture();
+    f.adopt_alice();
+    f.provision("box", Accelerator::None);
+    let target = listed_ref(&f, "box");
+    let code =
+        "import sys\nsys.stdout.write(''.join('line %06d é\\n' % i for i in range(20000)))\n";
+    let run =
+        f.b.start_code(&target, CodeLanguage::Python, code, &nc())
+            .unwrap();
+    let (output, last) = run_to_end(&f, &run);
+    assert_eq!(last.exit_code, Some(0));
+    let whole = 20000 * "line 000000 é\n".len() as u64;
+    assert_eq!(last.size, whole);
+    assert!(
+        output.len() as u64 <= CODE_BACKLOG,
+        "{} bytes read",
+        output.len()
+    );
+    assert!(output.starts_with("line ") && output.ends_with("line 019999 é\n"));
+    assert!(
+        output
+            .lines()
+            .all(|line| line.len() == "line 000000 é".len())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_poll_keeps_whole_characters_in_a_line_longer_than_it_reads() {
+    use colab_playground_core::backend::CodeLanguage;
+    use colab_playground_core::vm::CODE_BACKLOG;
+    let f = fixture();
+    f.adopt_alice();
+    f.provision("box", Accelerator::None);
+    let target = listed_ref(&f, "box");
+    // Read once the code has ended, which reads differently from code that still runs.
+    let run_ended = |code: &str| {
+        let run =
+            f.b.start_code(&target, CodeLanguage::Python, code, &nc())
+                .unwrap();
+        let exit = f
+            .state
+            .join("vm")
+            .join(&target.endpoint)
+            .join("code")
+            .join(&run.id)
+            .join("exit");
+        let end = Instant::now() + Duration::from_secs(30);
+        while !exit.exists() {
+            assert!(Instant::now() < end, "it never ended");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        run_to_end(&f, &run)
+    };
+
+    // One line of two-byte characters after one byte: a read of an even length ends inside one.
+    let (output, last) = run_ended("import sys\nsys.stdout.write('a' + 'é' * 20000)\n");
+    assert_eq!(last.exit_code, Some(0));
+    assert!(
+        output == format!("a{}", "é".repeat(20000)),
+        "read in parts, whole: {} bytes, {} replaced",
+        output.len(),
+        output.matches('\u{fffd}').count()
+    );
+
+    // More of three-byte characters than a poll keeps up with: where the part it skips ends,
+    // and where each read ends, is inside one.
+    let (output, last) = run_ended("import sys\nsys.stdout.write('€' * 30000)\n");
+    assert_eq!(last.size, 90_000);
+    assert!(!output.is_empty() && output.len() as u64 <= CODE_BACKLOG);
+    assert!(
+        output.chars().all(|c| c == '€'),
+        "{:?}",
+        output.chars().take(4).collect::<String>()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stopping_code_ends_what_it_started_too() {
+    use colab_playground_core::backend::CodeLanguage;
+    let f = fixture();
+    f.adopt_alice();
+    f.provision("box", Accelerator::None);
+    let target = listed_ref(&f, "box");
+    // A child that ignores SIGTERM, so only the SIGKILL that follows ends it.
+    let code = "python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); \
+                print(\"ready\", flush=True); time.sleep(300)' &\necho \"$!\"\nwait\n";
+    let run =
+        f.b.start_code(&target, CodeLanguage::Bash, code, &nc())
+            .unwrap();
+    let (mut output, mut offset) = (String::new(), 0);
+    let end = Instant::now() + Duration::from_secs(30);
+    while !output.contains("ready") {
+        assert!(Instant::now() < end, "{output}");
+        let poll = f.b.poll_code(&run, offset, &nc()).unwrap();
+        assert!(poll.running);
+        output.push_str(&poll.output);
+        offset = poll.offset;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let child: u32 = output.lines().next().unwrap().parse().unwrap();
+    assert!(process_runs(child));
+
+    assert!(f.b.stop_code(&run, &nc()).unwrap(), "it was running");
+    assert!(
+        !process_runs(child),
+        "the child that ignored SIGTERM is gone"
+    );
+    let poll = f.b.poll_code(&run, offset, &nc()).unwrap();
+    assert!(!poll.running);
+    assert_eq!(poll.exit_code, None, "ended by a signal, not on its own");
+    assert!(
+        !f.b.stop_code(&run, &nc()).unwrap(),
+        "nothing is left to stop"
+    );
+
+    // A folder that is gone leaves nothing to read.
+    std::fs::remove_dir_all(
+        f.state
+            .join("vm")
+            .join(&target.endpoint)
+            .join("code")
+            .join(&run.id),
+    )
+    .unwrap();
+    assert!(
+        f.b.poll_code(&run, 0, &nc())
+            .unwrap_err()
+            .is(ErrorKind::CodeFailed)
+    );
 }

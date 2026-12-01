@@ -43,7 +43,7 @@ The pieces:
 | File | For | Contents |
 | --- | --- | --- |
 | `colab-playground-x86_64-pc-windows-msvc.exe` | Windows x64 | The program itself |
-| `colab-playground-x86_64-unknown-linux-gnu.tar.gz` | Linux x64 | A folder `colab-playground-x86_64-unknown-linux-gnu` with `colab-playground`, `LICENSE`, `README.md` |
+| `colab-playground-x86_64-unknown-linux-gnu.tar.gz` | Linux x64 | A folder `colab-playground-x86_64-unknown-linux-gnu` with `colab-playground`, `LICENSE`, `README.md` and `share` (the launcher entry and the icon) |
 | `colab-playground-aarch64-apple-darwin.zip` | macOS, Apple silicon | A folder `colab-playground-aarch64-apple-darwin` with `Colab Playground.app`, `LICENSE`, `README.md` |
 | `SHA256SUMS` | All | The SHA-256 of the three files above |
 | `SHA256SUMS.sig` | All | The signature of `SHA256SUMS` ([The update signature](#the-update-signature)) |
@@ -54,7 +54,7 @@ does, and what Package checks before anything is attached:
 
 - **No version in the names.** The release tag says which version the files are. The Windows exe
   is the app itself and keeps its name when the app updates in place, and the folder the Linux
-  archive unpacks stays where the user put it. Installed copies fetch the files by these names
+  archive unpacks into stays where the user put it. Installed copies fetch the files by these names
   from `releases/download/<tag>/`: renaming a download, or the folder inside an archive, breaks
   updating for every installed copy.
 
@@ -66,7 +66,14 @@ does, and what Package checks before anything is attached:
   the binary in the archive is not `rwxr-xr-x`. It is built on the oldest Ubuntu runner GitHub
   offers (`ubuntu-22.04`) so it runs on as many distributions as possible; the resulting requirement
   is stated in [USAGE.md](USAGE.md#install-a-release). When that runner is retired, move to the
-  oldest one left and update the requirement there.
+  oldest one left and update the requirement there. `share` holds the launcher entry,
+  [`assets/linux/colab-playground.desktop`](../assets/linux/colab-playground.desktop), and the icon
+  in each size from `assets/icon/png` up to 512 pixels, laid out as under `~/.local/share`, where
+  the commands in [USAGE.md](USAGE.md#add-it-to-the-applications-menu-on-linux) copy them. A
+  release from before the entry has no `share`, and keeps none when it is rebuilt. The entry is
+  named after the window's app id, which is how a desktop matches the running window to it. The
+  job checks the entry with the `desktop-file-validate` of that runner, which rejects keys newer
+  than its version, so the entry uses only keys that version knows.
 - **macOS: a `.zip` holding the `.app`.** An `.app` is a folder and a release asset must be a single
   file. The workflow assembles the bundle: an `Info.plist` it writes (identifier
   `io.github.scarletkc.colab-playground`, version from Cargo, copyright line from `LICENSE`), the
@@ -80,6 +87,11 @@ does, and what Package checks before anything is attached:
 - The build sets `COLAB_PLAYGROUND_RELEASE_BUILD`, which marks the binary as a release download:
   only such a binary replaces itself with a newer release. Any other build (`cargo run`, a local
   release build, a distribution's package) offers the download page instead.
+- **No demo data.** The build leaves out the default `mock` feature (`--no-default-features`), so a
+  download runs only the real backend ([hard safety rules](DESIGN.md#hard-safety-rules)). A build
+  that sets `COLAB_PLAYGROUND_RELEASE_BUILD` but keeps the mock does not compile, so the two cannot
+  drift apart. Nothing else builds a download's configuration, so CI's Linux job lints it on every
+  pull request.
 - Release builds use `[profile.release]` in [`Cargo.toml`](../Cargo.toml) and are compiled from
   scratch, without a build cache.
 
@@ -301,7 +313,8 @@ the CI jobs, so the release pull request cannot be merged until they have run on
 ## Dry-running the packaging
 
 - **On pull requests** that change `release.yml`, `package.yml`, `release-please-config.json`,
-  `.release-please-manifest.json` or anything under `assets/icon/`, Package runs as a dry run.
+  `.release-please-manifest.json` or anything under `assets/icon/` or `assets/linux/`, Package runs
+  as a dry run.
 - **By hand:** Actions → Package → Run workflow, choose the branch, leave **tag** empty. Do this
   after changing `[profile.release]`, which the path filter does not cover.
 

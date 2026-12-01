@@ -1,0 +1,19 @@
+# The launcher entry the Linux download carries in share/applications (docs/USAGE.md, "Add it to
+# the applications menu on Linux"). Exec names the program as if it were on PATH; installing the
+# entry puts the program's full path there instead. The file name and StartupWMClass are the
+# window's app id (crates/app/src/app.rs): that is how a desktop matches the running window to
+# this entry and its icon. StartupNotify holds because gpui activates its first window with the
+# launcher's Wayland activation token; on X11 the launcher matches the window by StartupWMClass.
+# Comment is the package description from Cargo.toml, so the app is described as in the README
+# and the Windows executable. It has no translations, because that description has none.
+[Desktop Entry]
+Type=Application
+Name=Colab Playground
+Comment=A desktop app for the Google Colab CLI: accounts, GPU sessions with cost guards, port forwarding and plugins.
+Exec=colab-playground
+Icon=colab-playground
+Terminal=false
+Categories=Development;
+Keywords=Google;Colaboratory;GPU;TPU;runtime;
+StartupWMClass=colab-playground
+StartupNotify=true

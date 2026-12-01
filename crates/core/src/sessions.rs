@@ -14,6 +14,7 @@ use crate::accounts::AccountId;
 use crate::clock::serde_secs;
 use crate::error::{Error, Result};
 use crate::guard::{Concern, GuardPolicy, SpendMeter};
+use crate::plugins::ResolvedEndpoint;
 use crate::usage::RateReading;
 
 /// Hardware that can be requested from `colab new`.
@@ -249,6 +250,34 @@ pub struct TrackedSession {
     /// the account's only runtime: what its hardware burns, not an estimate.
     #[serde(default)]
     pub measured_rate: Option<RateReading>,
+    /// When the app connected the user's Google Drive to it, which stays connected until the
+    /// runtime stops. `None` says only that the app did not.
+    #[serde(default, with = "serde_secs::option")]
+    pub drive_connected_at: Option<SystemTime>,
+    /// The latest plugin run started on it, while that run may still be running or serving:
+    /// what the app needs to follow the run again after it restarts.
+    #[serde(default)]
+    pub run: Option<RunRecord>,
+}
+
+/// A plugin run the app started on a session. Nothing secret: the inputs are not kept, only
+/// the ports the endpoints were given from them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub plugin: String,
+    /// Run id (the run directory's name on the VM).
+    pub run_id: String,
+    #[serde(with = "serde_secs")]
+    pub started_at: SystemTime,
+    /// The endpoints, with their ports resolved from the inputs.
+    pub endpoints: Vec<ResolvedEndpoint>,
+    /// The run provisioned the session: it stops the session when cancelled, and when it
+    /// fails if `stop_on_failure`.
+    pub provisioned: bool,
+    pub stop_on_failure: bool,
+    /// The run was given secrets, which only the runtime's kernel keeps for hiding them in
+    /// what the run's polls print.
+    pub secrets: bool,
 }
 
 impl TrackedSession {
@@ -616,11 +645,18 @@ mod tests {
                 }),
                 stopped: None,
                 measured_rate: None,
+                drive_connected_at: None,
+                run: None,
             })
             .unwrap();
         let again = Ledger::load(&path).unwrap();
         let e = again.live(&acct, "s").unwrap();
         assert_eq!(e.auto_stop_at(), Some(t0 + Duration::from_secs(3600)));
+        // Saved before runs were recorded: no run.
+        let mut old = serde_json::to_value(e).unwrap();
+        old.as_object_mut().unwrap().remove("run");
+        let old: TrackedSession = serde_json::from_value(old).unwrap();
+        assert_eq!(old.run, None);
         assert_eq!(
             e.uptime(t0 + Duration::from_secs(10)),
             Duration::from_secs(10)
@@ -641,6 +677,8 @@ mod tests {
             watchdog: None,
             stopped: None,
             measured_rate: None,
+            drive_connected_at: None,
+            run: None,
         }
     }
 
@@ -834,6 +872,8 @@ mod tests {
             watchdog: Some(wd),
             stopped: None,
             measured_rate: None,
+            drive_connected_at: None,
+            run: None,
         };
         assert_eq!(s.auto_stop_at(), Some(t0 + Duration::from_secs(600)));
         s.watchdog = Some(dead);

@@ -38,8 +38,8 @@ runtime to your computer and runs plugins on the runtime. Written in Rust with G
   without switching. Before a switch the app lists what it affects.
 - **Sessions on the hardware you want.** Pick CPU, a GPU or a TPU, high RAM and a minimum GPU
   memory. Colab hands out an A100 with 40 GB or 80 GB at random; with a minimum set, the app gives
-  back a smaller GPU and tries again. Runtimes opened in the browser are listed too, and can be
-  stopped.
+  back a smaller GPU and tries again. Each runtime shows the country and Google Cloud region it
+  runs in. Runtimes opened in the browser are listed too, and can be stopped.
 - **Cost guards.** Auto-stop and idle stop run on the runtime itself, so they apply even when the
   app is closed. A spending cap and a balance floor are checked while the app runs. Balance, burn
   rate and time left are shown live.
@@ -47,7 +47,16 @@ runtime to your computer and runs plugins on the runtime. Written in Rust with G
 - **Plugins.** A manifest plus one script that runs only on the Colab runtime, never on your
   computer. Bundled: "Deploy a GGUF model" serves a Hugging Face GGUF model with llama.cpp
   (OpenAI-compatible API plus web chat) and picks the best quantisation that fits the GPU it gets.
-  Write your own with [docs/PLUGINS.md](docs/PLUGINS.md).
+  A deployment left running when the app closes is picked up again when it starts. A plugin can
+  ask for your Google Drive, which you connect for a run if you choose to. Write your own with
+  [docs/PLUGINS.md](docs/PLUGINS.md) and get it listed for others in
+  [docs/COMMUNITY_PLUGINS.md](docs/COMMUNITY_PLUGINS.md).
+- **Command line for scripts and AI agents.** Once you allow it in Settings,
+  `colab-playground ctl` reads the accounts, runtimes and usage from the running app as JSON. With
+  a second permission it also starts, stops and extends runtimes, runs code on them, forwards their
+  ports, refreshes the usage and switches accounts there, and the window shows it as it happens
+  ([how](docs/USAGE.md#control-from-the-command-line)). `colab-playground mcp` offers the same
+  commands to agents that speak MCP ([how](docs/USAGE.md#control-from-an-mcp-client)).
 - **Languages and theme.** 简体中文, 繁體中文, 日本語, 한국어 and English; light, dark or follow the
   system.
 
@@ -55,7 +64,7 @@ Every limit and default is editable in Settings and can be overridden for a sing
 deployment.
 
 <p align="center">
-  <img src="docs/images/sessions.png" alt="The Sessions page: an A100 and a T4 runtime with burn rate, spend so far and an auto-stop countdown, each with Stop and end billing, Extend by 2 h and Forward a port" width="49%" />
+  <img src="docs/images/sessions.png" alt="The Sessions page: an A100 and a T4 runtime with their location, burn rate, spend so far and an auto-stop countdown, each with Stop and end billing, Extend by 2 h and Forward a port" width="49%" />
   <img src="docs/images/deploy.png" alt="The Deploy a GGUF model page: a Hugging Face repository search, the files available and the quantisation estimated for a 40 GB and an 80 GB GPU" width="49%" />
 </p>
 
@@ -86,6 +95,8 @@ Requirements, backend flags, demo scenarios and where settings are stored:
 - Runtimes the app did not start (for example opened in the browser) get no auto-stop from it;
   they are listed so you can stop them.
 - A plugin runs its script on your paid runtime. Install only plugins you trust.
+- Google Drive connected to a runtime stays connected until the runtime stops, and any code on it
+  can read, change and delete everything in your Drive.
 - Unknown usage is never shown as zero: it is marked unknown or outdated, and the guards report
   that they cannot check a limit while usage is unknown.
 
@@ -94,6 +105,8 @@ Requirements, backend flags, demo scenarios and where settings are stored:
 - [docs/USAGE.md](docs/USAGE.md): install a release, build and run, demo data, where things are
   stored.
 - [docs/PLUGINS.md](docs/PLUGINS.md): writing a plugin (manifest, environment, status, security).
+- [docs/COMMUNITY_PLUGINS.md](docs/COMMUNITY_PLUGINS.md): plugins by others, and how to get yours
+  listed.
 - [docs/DESIGN.md](docs/DESIGN.md): the product principle, the scope and the rules every change
   follows.
 - [docs/TESTING.md](docs/TESTING.md): how a change is checked, and optional checklists for real
@@ -103,6 +116,7 @@ Requirements, backend flags, demo scenarios and where settings are stored:
 - [docs/COLAB_NOTES.md](docs/COLAB_NOTES.md): Colab and CLI behaviour the app is built around.
 - [docs/ROADMAP.md](docs/ROADMAP.md): planned but not built.
 - [docs/RELEASING.md](docs/RELEASING.md): how a release is made and what each download contains.
+- [CONTRIBUTING.md](CONTRIBUTING.md): issues and pull requests from outside the project.
 
 ## License
 

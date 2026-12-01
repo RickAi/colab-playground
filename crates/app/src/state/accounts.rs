@@ -386,23 +386,44 @@ impl AppState {
             return;
         };
         let to = to.clone();
+        self.switch_account_for(to, None, cx);
+    }
+
+    /// Makes `to` the active account, from the switch dialog or for the command-line operation
+    /// `operation`. A switch dialog still open when it is done lists what switching affected as
+    /// it was before, so it closes; a failure shows in the dialog that asked for it, or, from
+    /// the command line, which opened none, in a toast.
+    pub(super) fn switch_account_for(
+        &mut self,
+        to: AccountId,
+        operation: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.run_backend(
             Op::Switch,
             cx,
             move |backend, cancel| backend.switch_account(&to, cancel),
-            |state, result, cx| match result {
-                Ok(view) => {
-                    state.dialog = None;
-                    let email = view.active_email.clone().unwrap_or_default();
-                    state.accounts = Load::Ready(view);
-                    state.toast_done(tr_args(cx, keys::SWITCH_DONE, &[("email", &email)]), cx);
-                    state.refresh_usage_after_change(cx);
-                    state.load_runtimes(cx);
+            move |state, result, cx| {
+                if let Some(id) = &operation {
+                    state.operation_ended(id, result.as_ref().map(|_| None));
                 }
-                Err(error) => {
-                    if let Some(AccountDialog::Switch { error: shown, .. }) = &mut state.dialog {
-                        *shown = Some(error);
+                match result {
+                    Ok(view) => {
+                        if matches!(state.dialog, Some(AccountDialog::Switch { .. })) {
+                            state.dialog = None;
+                        }
+                        let email = view.active_email.clone().unwrap_or_default();
+                        state.accounts = Load::Ready(view);
+                        state.toast_done(tr_args(cx, keys::SWITCH_DONE, &[("email", &email)]), cx);
+                        state.refresh_usage_after_change(cx);
+                        state.load_runtimes(cx);
                     }
+                    Err(error) => match &mut state.dialog {
+                        Some(AccountDialog::Switch { error: shown, .. }) if operation.is_none() => {
+                            *shown = Some(error);
+                        }
+                        _ => state.toast_error(&error, cx),
+                    },
                 }
             },
         );

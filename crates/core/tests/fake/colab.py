@@ -5,12 +5,17 @@ Mimics the observable behaviour of google-colab-cli 0.8.0 that the core relies
 on: global ``--config`` state files and their pruning, ``sessions`` / ``usage``
 / ``new`` / ``exec`` / ``stop`` / ``version`` / ``whoami`` output formats and
 exit codes, the copy-paste OAuth prompt, HTTP 400 for unentitled
-accelerators, an allocation request Colab never answers, and ``ssh --proxy-mode`` (including its auto-create of unknown
-session names and HTTP 429). Snippets sent with ``exec`` are compiled (syntax
+accelerators, an allocation request Colab never answers, ``ssh --proxy-mode`` (including its auto-create of unknown
+session names and HTTP 429), and ``drivemount`` (see fake_automation). Snippets sent with ``exec`` are compiled (syntax
 errors surface like kernel tracebacks) and the core's known snippets get
-simulated answers. State lives under ``$CPG_FAKE_STATE`` (see fake_common).
+simulated answers, except the code-run ones, which run for real in a folder
+that stands for the runtime's. Runtimes are allocated only through the fake
+``Client.assign``, as the real CLI's are. State lives under
+``$CPG_FAKE_STATE`` (see fake_common).
 """
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -21,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fake_common as fc  # noqa: E402
 
 MARK = "__CPG_RESULT__ "
+VM_BASE = "/root/.colab-playground"
 
 
 def out(line=""):
@@ -125,21 +131,10 @@ def cmd_usage(state_path, args):
     return 0
 
 
-def allocate(s, name, session, acc, high_mem):
-    s["counter"] += 1
-    ep = "gpu-%s-s-%04d" % (acc.lower(), s["counter"]) if acc != "NONE" else "m-s-%04d" % s["counter"]
-    vram = {"T4": 15360, "L4": 23034, "G4": 97887, "H100": 81559}.get(acc)
-    if acc == "A100":
-        seq = s["knobs"]["a100_sequence"]
-        idx = s.setdefault("a100_count", 0)
-        vram = seq[min(idx, len(seq) - 1)]
-        s["a100_count"] = idx + 1
-    variant = "GPU" if acc in ("T4", "L4", "G4", "A100", "H100") else ("TPU" if acc.startswith("V") else "DEFAULT")
-    fc.account_state(s, name)["assignments"][ep] = {
-        "accelerator": acc, "variant": variant, "shape": "HIGH_RAM" if high_mem else "STANDARD",
-        "vram": vram, "created": time.time(), "session": session,
-    }
-    return ep
+def assign(name, session, acc, high_mem):
+    """Allocates the way the real CLI does, through `Client.assign`, looked up at the call so the
+    tunnel's guard can take it away."""
+    return fc.Client(fc.Prod(), None, name=name).assign(session, acc, high_mem)
 
 
 def cmd_new(state_path, args):
@@ -159,8 +154,7 @@ def cmd_new(state_path, args):
         if s["knobs"]["no_answer_hangs"]:
             # Colab allocates a VM but the reply never arrives, so the CLI records
             # no session (the VM is listed as `[?]`) and keeps waiting.
-            allocate(s, name, session, acc, "--high-mem" in args)
-            fc.save_server(s)
+            assign(name, session, acc, "--high-mem" in args)
             time.sleep(600)
             return 1
         # How 0.8.0 (Typer with rich) ends once its retries of the request ran out
@@ -168,8 +162,7 @@ def cmd_new(state_path, args):
         err("ReadTimeout: HTTPSConnectionPool(host='colab.research.google.com', port=443): ")
         err("Read timed out. (read timeout=120)")
         return 1
-    ep = allocate(s, name, session, acc, "--high-mem" in args)
-    fc.save_server(s)
+    ep = assign(name, session, acc, "--high-mem" in args)
     records = load_state(state_path)
     records[session] = {"name": session, "token": "proxy-token", "url": "https://proxy.invalid", "endpoint": ep,
                         "token_expires_at": "2999-01-01T00:00:00Z", "accelerator": acc, "variant": "GPU",
@@ -202,9 +195,37 @@ def watchdog_reply(wd, now):
             "alive": bool(wd.get("running"))}
 
 
+def run_code_snippet(code, env, ep):
+    """Runs a code-run snippet for real, with the runtime's folders moved under the fake state
+    (one per runtime): the code it starts is a process on this computer. Returns the snippet's
+    result, or None (with a traceback on stderr) when it raised."""
+    vm = os.path.join(fc.STATE, "vm", ep)
+    content = os.path.join(vm, "content")
+    os.makedirs(content, exist_ok=True)
+    code = code.replace(VM_BASE, vm).replace('"/content"', json.dumps(content))
+    saved = dict(os.environ)
+    os.environ.update(env)
+    printed = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(printed):
+            exec(compile(code, "<cell>", "exec"), {"__name__": "__main__"})
+    except Exception as exc:
+        err("Traceback (most recent call last):\n%s: %s" % (type(exc).__name__, exc))
+        return None
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    for line in reversed(printed.getvalue().splitlines()):
+        if line.startswith(MARK):
+            return json.loads(line[len(MARK):])
+    return None
+
+
 def simulate(code, env, s, ep, a):
     """Answers for the core's known snippets."""
     now = time.time()
+    if VM_BASE + "/code/" in code:
+        return run_code_snippet(code, env, ep)
     if '"--query-gpu=name,memory.total"' in code:
         names = {"T4": "Tesla T4", "L4": "NVIDIA L4", "H100": "NVIDIA H100 80GB HBM3", "G4": "NVIDIA RTX PRO 6000"}
         gpu = names.get(a["accelerator"])
@@ -244,45 +265,64 @@ def simulate(code, env, s, ep, a):
                              "env": {k: v for k, v in env.items() if k.startswith("PLUGIN_")}}
         return {"pid": 4242, "run_dir": "/root/.colab-playground/runs/" + run_id}
     if "CPG_LOG_OFFSET" in code:
-        run = s["runs"].get(env.get("CPG_RUN_ID", ""))
-        if run is None:
-            return {"status": None, "alive": False, "log": "", "offset": 0}
-        stages = s["knobs"]["plugin_stages"]
-        fail = s["knobs"]["plugin_fail_stage"]
-        secret = run["env"].get("PLUGIN_HF_TOKEN") or run["env"].get("PLUGIN_INPUT_API_KEY") or ""
-        # A poll returns one log line. The script takes a step, and writes its lines, only once
-        # the log it wrote before has been read; after the step that fails it writes a last line
-        # and exits.
-        lines = run.setdefault("log", [])
-        off = int(env.get("CPG_LOG_OFFSET") or 0)
-        if off >= len(lines) and not run.get("exited"):
-            if fail in stages[:run["polls"]]:
-                lines.append("exiting after the failure\n")
-                run["exited"] = True
-            else:
-                lines.append("poll %d (debug secret=%s)\n" % (run["polls"], secret))
-                lines.extend("poll %d line %d\n" % (run["polls"], i) for i in range(s["knobs"]["plugin_log_backlog"]))
-                run["polls"] += 1
-        n = run["polls"] - 1
-        log = {"log": "".join(lines[off:off + 1]), "offset": min(off + 1, len(lines)), "size": len(lines),
-               "skipped": 0 if off else s["knobs"]["plugin_log_skipped"]}
-        if run["killed"]:
-            return dict(log, status={"state": "failed", "stage": None, "message": "stopped"}, alive=False)
-        if fail in stages[:n + 1]:
-            st = {"state": "failed", "stage": fail, "message": "simulated failure (token %s)" % secret}
-            return dict(log, status=st, alive=not run.get("exited"))
-        if n < len(stages):
-            st = {"state": "running", "stage": stages[n], "progress": 0.5, "message": "working on " + stages[n]}
-            return dict(log, status=st, alive=True)
-        ready = {"state": "ready", "stage": stages[-1], "progress": 1.0, "message": "ready",
-                 "outputs": {"model_id": "fake-model", "quant": "Q8_0" if (a.get("vram") or 0) > 70000 else "Q4_K_M"}}
-        return dict(log, status=ready, alive=True)
+        reply = poll_reply(env, s, a)
+        # Like the snippet: with the secrets gone from the kernel, a run that was given some
+        # prints only its state.
+        if s["knobs"]["kernel_restarted"] and env.get("CPG_SCRUB_REQUIRED") == "1":
+            st = reply.get("status")
+            return dict(reply, log="", offset=reply.get("size", 0), skipped=0, withheld=True,
+                        status={"state": st["state"]} if st else None)
+        return reply
     if "os.killpg" in code:
         run = s["runs"].get(env.get("CPG_RUN_ID", ""))
         if run:
             run["killed"] = True
         return {"signalled": bool(run)}
+    if "fuse.drive" in code:
+        mounted = bool(a.get("drive", {}).get("mounted"))
+        if not mounted:
+            return {"mounted": False, "folder": None, "mounts": [], "entries": ["FileNotFoundError"]}
+        return {"mounted": True, "folder": "/content/drive/MyDrive",
+                "mounts": ["drive /content/drive fuse.drive rw,nosuid,nodev,relatime 0 0"],
+                "entries": ["MyDrive", "Shareddrives"]}
     return None
+
+
+def poll_reply(env, s, a):
+    """A poll of a plugin run: its status, whether it is alive, and the next line of its log."""
+    run = s["runs"].get(env.get("CPG_RUN_ID", ""))
+    if run is None:
+        return {"status": None, "alive": False, "log": "", "offset": 0}
+    stages = s["knobs"]["plugin_stages"]
+    fail = s["knobs"]["plugin_fail_stage"]
+    secret = run["env"].get("PLUGIN_HF_TOKEN") or run["env"].get("PLUGIN_INPUT_API_KEY") or ""
+    # A poll returns one log line. The script takes a step, and writes its lines, only once
+    # the log it wrote before has been read; after the step that fails it writes a last line
+    # and exits.
+    lines = run.setdefault("log", [])
+    off = int(env.get("CPG_LOG_OFFSET") or 0)
+    if off >= len(lines) and not run.get("exited"):
+        if fail in stages[:run["polls"]]:
+            lines.append("exiting after the failure\n")
+            run["exited"] = True
+        else:
+            lines.append("poll %d (debug secret=%s)\n" % (run["polls"], secret))
+            lines.extend("poll %d line %d\n" % (run["polls"], i) for i in range(s["knobs"]["plugin_log_backlog"]))
+            run["polls"] += 1
+    n = run["polls"] - 1
+    log = {"log": "".join(lines[off:off + 1]), "offset": min(off + 1, len(lines)), "size": len(lines),
+           "skipped": 0 if off else s["knobs"]["plugin_log_skipped"]}
+    if run["killed"]:
+        return dict(log, status={"state": "failed", "stage": None, "message": "stopped"}, alive=False)
+    if fail in stages[:n + 1]:
+        st = {"state": "failed", "stage": fail, "message": "simulated failure (token %s)" % secret}
+        return dict(log, status=st, alive=not run.get("exited"))
+    if n < len(stages):
+        st = {"state": "running", "stage": stages[n], "progress": 0.5, "message": "working on " + stages[n]}
+        return dict(log, status=st, alive=True)
+    ready = {"state": "ready", "stage": stages[-1], "progress": 1.0, "message": "ready",
+             "outputs": {"model_id": "fake-model", "quant": "Q8_0" if (a.get("vram") or 0) > 70000 else "Q4_K_M"}}
+    return dict(log, status=ready, alive=True)
 
 
 def cmd_exec(state_path, args):
@@ -301,6 +341,11 @@ def cmd_exec(state_path, args):
         else:
             i += 1
     s, ep, a = lookup(state_path, name, session)
+    # As in the real one, the first exec starts the session's kernel, recorded with the session.
+    records = load_state(state_path)
+    if not records[session].get("kernel_id"):
+        records[session]["kernel_id"] = "kernel-" + ep
+        save_state(state_path, records)
     code = sys.stdin.read()
     if not code.strip():
         return 0
@@ -343,6 +388,11 @@ def cmd_stop(state_path, args):
         out("[colab] Session '%s' not found." % session)
         return 0
     out("[colab] Stopping session '%s'..." % session)
+    # The real CLI drops the record last, after shutting the kernel down and releasing the
+    # runtime over the network; `stop_hold` stretches that time for a test.
+    end = time.time() + 60
+    while fc.knob("stop_hold") and time.time() < end:
+        time.sleep(0.05)
     s = fc.server()
     mine = fc.account_state(s, name)["assignments"]
     # Like the CLI: a record without token expiry is refreshed from the
@@ -381,21 +431,47 @@ def cmd_ssh(state_path, args):
         return 2
     name = require_account()
     session = opt(args, "-s", "--session")
+    if fc.knob("proxy_record_pruned"):
+        # Another command pruning the record after the tunnel checked it.
+        records = load_state(state_path)
+        records.pop(session, None)
+        save_state(state_path, records)
     records = load_state(state_path)
-    s = fc.server()
     if session not in records:
-        # Real CLI behaviour: `--proxy-mode -s NAME` creates a missing session.
-        ep = allocate(s, name, session, "NONE", False)
+        # Real CLI behaviour: `--proxy-mode -s NAME` creates a missing session, as `colab new` does.
+        ep = assign(name, session, "NONE", False)
+        s = fc.server()
         s.setdefault("autocreated", []).append(session)
         fc.save_server(s)
         records[session] = {"name": session, "token": "t", "url": "u", "endpoint": ep}
         save_state(state_path, records)
-    if s["knobs"]["ssh_busy"]:
+    if fc.knob("ssh_busy"):
         err("[colab] Already-active SSH session (HTTP 429): another `colab ssh` is connected to this runtime. Disconnect it and retry.")
         return 1
     # Bridge: stay connected until ssh closes our stdin.
     while sys.stdin.buffer.read(1024):
         pass
+    return 0
+
+
+def cmd_drivemount(state_path, args):
+    name = require_account()
+    session = opt(args, "-s", "--session")
+    # The real one is in the CLI's automation module, which only the drive wrapper's interpreter
+    # has here.
+    automation = sys.modules.get("colab_cli.commands.automation")
+    if automation is None:
+        err("fake colab: drivemount runs only under the fake interpreter")
+        return 2
+    _, ep, a = lookup(state_path, name, session)
+    drive = dict(a.get("drive", {}))
+    automation.drivemount(session, drive)
+    # Read again: a test changes knobs while the mount waits for the user.
+    s = fc.server()
+    assignment = fc.account_state(s, name)["assignments"].get(ep)
+    if assignment is not None:
+        assignment["drive"] = drive
+        fc.save_server(s)
     return 0
 
 
@@ -406,6 +482,7 @@ def main():
     if argv[:1] == ["--config"]:
         state_path = argv[1]
         argv = argv[2:]
+    fc.CLI_STATE_FILE = state_path
     if not argv:
         err("Usage: colab [OPTIONS] COMMAND [ARGS]...")
         return 2
@@ -414,7 +491,7 @@ def main():
         out("Version: 0.8.0-fake")
         return 0
     handlers = {"sessions": cmd_sessions, "usage": cmd_usage, "new": cmd_new, "exec": cmd_exec,
-                "stop": cmd_stop, "whoami": cmd_whoami, "ssh": cmd_ssh}
+                "stop": cmd_stop, "whoami": cmd_whoami, "ssh": cmd_ssh, "drivemount": cmd_drivemount}
     if cmd not in handlers:
         err("Error: No such command '%s'." % cmd)
         return 2

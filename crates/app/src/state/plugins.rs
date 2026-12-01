@@ -8,11 +8,11 @@ use std::path::PathBuf;
 
 use colab_playground_core::{
     Error,
-    plugins::{Capability, PluginInfo, PluginPreview, PluginSource},
+    plugins::{Capability, PluginFailure, PluginInfo, PluginPreview},
 };
 use gpui::{AppContext, Context};
 
-use super::{AppState, InputSlot, Load, Op, Overlay, ops::key_of};
+use super::{AppState, InputSlot, Load, Op, Overlay, PluginView, ops::key_of};
 use crate::i18n::{keys, tr_args};
 
 /// The Hugging Face token's name in the vault.
@@ -28,14 +28,36 @@ pub enum InstallPrompt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemovePrompt {
+    /// The plugin's id, or the folder's name for a folder that failed to load.
     pub id: String,
     pub name: String,
+    /// A folder of the plugins directory that failed to load, not an installed plugin.
+    pub failed: bool,
     pub error: Option<Error>,
+}
+
+impl RemovePrompt {
+    fn op(&self) -> Op {
+        if self.failed {
+            failed_op(&self.id)
+        } else {
+            Op::PluginChange(key_of(&self.id))
+        }
+    }
+}
+
+/// The call that removes the folder `folder`, which failed to load. Its key differs from a
+/// plugin's: the folder may be named after one that loaded, such as a bundled plugin.
+pub fn failed_op(folder: &str) -> Op {
+    Op::PluginChange(key_of(&("failed", folder)))
 }
 
 #[derive(Default)]
 pub struct PluginsState {
     pub(crate) list: Load<Vec<PluginInfo>>,
+    pub(crate) failed: Vec<PluginFailure>,
+    /// A read was asked for while one ran, which may have read the folder before a change.
+    pub(crate) read_again: bool,
     pub(crate) hf_token: Load<bool>,
 }
 
@@ -50,6 +72,11 @@ impl AppState {
         &self.plugins.list
     }
 
+    /// Folders of the plugins directory that failed to load, as of the last read.
+    pub fn failed_plugins(&self) -> &[PluginFailure] {
+        &self.plugins.failed
+    }
+
     pub fn plugin(&self, id: &str) -> Option<&PluginInfo> {
         self.plugins
             .list
@@ -58,17 +85,32 @@ impl AppState {
             .find(|plugin| plugin.manifest.id == id)
     }
 
-    /// Bundled, enabled plugins (the Overview's quick-deploy cards).
+    /// The Overview's quick-deploy cards: enabled plugins the user left on it.
     pub fn quick_deploys(&self) -> Vec<&PluginInfo> {
         self.plugins
             .list
             .ready()
             .map(|list| {
                 list.iter()
-                    .filter(|p| p.enabled && p.source == PluginSource::Bundled)
+                    .filter(|p| p.enabled && self.shown_on_overview(&p.manifest.id))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether the plugin `id` has a card on the Overview while it is enabled.
+    pub fn shown_on_overview(&self, id: &str) -> bool {
+        !self.settings.overview_hidden.contains(id)
+    }
+
+    pub fn set_shown_on_overview(&mut self, id: String, shown: bool, cx: &mut Context<Self>) {
+        if shown {
+            self.settings.overview_hidden.remove(&id);
+        } else {
+            self.settings.overview_hidden.insert(id);
+        }
+        self.persist_settings(cx);
+        cx.notify();
     }
 
     /// Whether a Hugging Face token is stored.
@@ -77,20 +119,54 @@ impl AppState {
     }
 
     pub fn load_plugins(&mut self, cx: &mut Context<Self>) {
+        self.refresh_plugins(cx);
+        self.check_hf_token(cx);
+    }
+
+    /// Reads the plugins directory again, so what was changed there shows without a restart.
+    pub fn refresh_plugins(&mut self, cx: &mut Context<Self>) {
+        if self.ops.is_running(Op::Plugins) {
+            self.plugins.read_again = true;
+            return;
+        }
         self.plugins.list.begin();
         self.run_backend(
             Op::Plugins,
             cx,
-            |backend, _| Ok(backend.plugins()),
+            |backend, _| backend.plugins(),
             |state, result, cx| {
-                state.plugins.list = match result {
-                    Ok(list) => Load::Ready(list),
-                    Err(error) => Load::Failed(error),
-                };
+                match result {
+                    Ok(listed) => {
+                        state.plugins.list = Load::Ready(listed.plugins);
+                        state.plugins.failed = listed.failed;
+                        state.close_orphaned_run_form();
+                    }
+                    Err(error) => {
+                        state.plugins.list = Load::Failed(error);
+                        state.plugins.failed.clear();
+                    }
+                }
+                if std::mem::take(&mut state.plugins.read_again) {
+                    state.refresh_plugins(cx);
+                }
                 cx.notify();
             },
         );
-        self.check_hf_token(cx);
+    }
+
+    /// A run form whose plugin a read no longer finds (its folder was removed or broken) has
+    /// nothing to draw, and it would stand in for the list that says why.
+    fn close_orphaned_run_form(&mut self) {
+        let orphaned = self
+            .run_form
+            .as_ref()
+            .is_some_and(|form| self.plugin(&form.plugin).is_none());
+        if orphaned {
+            self.run_form = None;
+            if self.plugin_view == PluginView::Form {
+                self.plugin_view = PluginView::List;
+            }
+        }
     }
 
     fn check_hf_token(&mut self, cx: &mut Context<Self>) {
@@ -288,6 +364,18 @@ impl AppState {
         self.overlay = Some(Overlay::RemovePlugin(RemovePrompt {
             id,
             name,
+            failed: false,
+            error: None,
+        }));
+        cx.notify();
+    }
+
+    /// Asks before deleting a folder of the plugins directory that failed to load.
+    pub fn request_remove_failed_plugin(&mut self, folder: String, cx: &mut Context<Self>) {
+        self.overlay = Some(Overlay::RemovePlugin(RemovePrompt {
+            id: folder.clone(),
+            name: folder,
+            failed: true,
             error: None,
         }));
         cx.notify();
@@ -297,12 +385,19 @@ impl AppState {
         let Some(Overlay::RemovePlugin(prompt)) = &self.overlay else {
             return;
         };
-        let (id, name) = (prompt.id.clone(), prompt.name.clone());
-        let work_id = id.clone();
+        let (op, failed) = (prompt.op(), prompt.failed);
+        let name = prompt.name.clone();
+        let work_id = prompt.id.clone();
         self.run_backend(
-            Op::PluginChange(key_of(&id)),
+            op,
             cx,
-            move |backend, _| backend.remove_plugin(&work_id),
+            move |backend, _| {
+                if failed {
+                    backend.remove_failed_plugin(&work_id)
+                } else {
+                    backend.remove_plugin(&work_id)
+                }
+            },
             move |state, result, cx| {
                 match result {
                     Ok(()) => {
@@ -334,5 +429,25 @@ impl AppState {
 
     pub fn wants_hf_token(info: &PluginInfo) -> bool {
         info.manifest.needs.contains(&Capability::HfToken)
+    }
+
+    /// The plugin asks for the user's Google Drive (connected only when the user chooses to).
+    pub fn wants_drive(info: &PluginInfo) -> bool {
+        info.manifest.needs.contains(&Capability::Drive)
+    }
+
+    /// Whether the app connected the user's Google Drive to `name`, a session of the active
+    /// account, as listed.
+    pub fn drive_connected_on(&self, name: &str) -> bool {
+        self.runtimes().ready().is_some_and(|view| {
+            view.runtimes.iter().any(|runtime| {
+                runtime.on_active_account
+                    && runtime.id.name.as_deref() == Some(name)
+                    && runtime
+                        .tracked
+                        .as_ref()
+                        .is_some_and(|t| t.drive_connected_at.is_some())
+            })
+        })
     }
 }

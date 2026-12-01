@@ -11,10 +11,15 @@ Nothing is checked twice, and nothing waits for a person to check it by hand.
   suite locally as well: while working, run only the checks of what you changed.
 - A pull request that changes only docs (Markdown files and `docs/`) builds and tests nothing.
   The CI jobs still report, because `main` waits for them, with every step skipped.
+- A push to `main` repeats no CI job that passed on its pull request: the branch was up to date
+  with `main`, so the job checked the same files. A job still runs there when its pull request
+  did not pass it, when the push changes the build cache's key (`Cargo.toml`, `Cargo.lock`, the
+  toolchain), or when `main` no longer has that job's cache, because pull requests build from
+  `main`'s cache and never save their own.
 - What the mock backend or the fake CLI covers is not checked again on the real backend.
-- A check that a test, a script or an agent can make is automated, never left to a person. On the
-  real backend an agent acts only when asked to
-  ([hard safety rules](DESIGN.md#hard-safety-rules)), because it spends compute units there.
+- A check that a test, a script or an agent can make is automated, never left to a person. A
+  check on the real Colab spends compute units, so an agent makes one only with the user's
+  approval and cleans up after it ([hard safety rules](DESIGN.md#hard-safety-rules)).
 - What is left, the real Colab and a real update, is found out in use. A problem that shows up
   there is fixed when it shows up.
 
@@ -113,18 +118,28 @@ and Settings → About → Backend must read "Colab CLI".
    "No attempt got the requested hardware (2 tries)." with nothing left running. Only then, if
    wanted, the real lottery: "NVIDIA A100", minimum 70 GB, 3 attempts; stop it as soon as it is
    ready.
-9. **llama.cpp plugin, small model.** Overview → "Deploy a model". Model repository
+9. **llama.cpp plugin, small model.** Overview → "Deploy" on "Deploy a GGUF model". Model repository
    `unsloth/Qwen3-0.6B-GGUF`, quantisation `auto`; change the hardware from A100 to T4, auto-stop
    30 minutes, keep "Stop the new session if this fails" on, "Deploy". Expect the stages "Check the
    GPU", "Choose a quantisation", "Download the model", "Start the server", "Warm up", then "Ready.
    Its addresses are below." Turn on "Forward to this computer" and expect "Answering"; open the
-   web chat or use "Try it". Then "Stop and end billing". Do not restart the app mid-run: the run
-   view is not recovered after a restart (see "Plugin runs" in [ROADMAP.md](ROADMAP.md)).
+   web chat or use "Try it". Then "Stop and end billing". Optional: deploy again, quit mid-run
+   with "Leave running and quit" and start the app again. Expect "Reconnected to `<name>`: Deploy
+   a GGUF model", the stages and the log from its start on the deployment's page, and the same end
+   as before; then "Stop and end billing".
 10. **Auto-stop with the app closed.** Start a CPU runtime with a 10-minute auto-stop and check
     that "Auto-stop is set on the runtime…" appears again. Quit and choose "Leave running and
     quit". After the deadline plus 2 minutes the runtime must be gone from the Colab web UI and,
     after restarting the app, from Sessions. If it is still there 5 minutes past the deadline,
     stop it by hand: the watchdog did not release it.
+11. **Google Drive** (CPU runtime). Install from a folder a plugin whose manifest declares
+    `needs = ["drive"]` and whose `run.sh` is
+    `ls "$PLUGIN_DRIVE_DIR"; echo '{"state": "ready"}' >"$PLUGIN_STATUS_FILE"`. Deploy it on "CPU only"
+    with "Connect Google Drive" on. Expect "Connecting Google Drive…", then the authorization
+    page: click Continue before allowing anything and expect "Colab didn't get access to your
+    Drive" with the page asked for again; then open the page, allow access as the active account
+    and click Continue. Expect the Google Drive step done with "/content/drive/MyDrive", the log
+    listing your Drive, and "Drive connected" on the runtime's card. Then "Stop and end billing".
 
 **Afterwards, make sure nothing is billing:** Sessions shows "Nothing is running" with no "Couldn't
 list runtimes on …" error for any account, the burn rate reads "Not in use", and the Colab web UI's

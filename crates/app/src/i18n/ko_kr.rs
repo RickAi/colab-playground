@@ -80,6 +80,72 @@ pub(super) const MESSAGES: Messages = &[
         "저장되지 않음: 구성 폴더를 찾지 못했습니다.",
     ),
     (SETTINGS_FILE_OPEN, "폴더 열기"),
+    (SETTINGS_CONTROL_SECTION_TITLE, "명령줄"),
+    (
+        SETTINGS_CONTROL_SECTION_DESCRIPTION,
+        "이 컴퓨터의 스크립트와 AI 에이전트가 Colab Playground와 함께 작동하게 합니다.",
+    ),
+    (SETTINGS_CONTROL_TITLE, "명령줄에서 제어 허용"),
+    (
+        SETTINGS_CONTROL_DESCRIPTION,
+        "켜면 이 컴퓨터에서 직접 실행하는 프로그램이 이 앱의 ctl 명령으로 계정, 런타임, 사용량을 이 창에 표시된 그대로 읽을 수 있습니다. 이것만으로는 아무것도 변경할 수 없습니다.",
+    ),
+    (SETTINGS_CONTROL_CHANGES_TITLE, "변경도 허용"),
+    (
+        SETTINGS_CONTROL_CHANGES_DESCRIPTION,
+        "켜면 해당 프로그램이 활성 계정에서 런타임을 시작하고 자동 중지를 연장하거나 설정하며 포트를 포워딩하고 그 위에서 코드를 실행할 수 있고, 저장된 모든 계정의 런타임을 중지하고, 사용량을 새로 고치고, 저장된 계정 간에 전환할 수 있습니다. 실행된 코드는 해당 런타임의 모든 것을 변경할 수 있습니다. 런타임은 중지될 때까지 컴퓨팅 단위를 사용합니다. 기본값과 한도는 그대로 적용되며, 이를 변경할 수 있는 곳은 이 창뿐입니다.",
+    ),
+    (SETTINGS_CONTROL_PROGRAM_TITLE, "실행할 프로그램"),
+    (
+        SETTINGS_CONTROL_PROGRAM_DESCRIPTION,
+        "스크립트와 AI 에이전트는 이 파일에 ctl과 명령을 붙여 실행합니다(예: ctl status). 앱을 옮기면 이 경로도 바뀝니다.",
+    ),
+    (
+        CONTROL_OFF,
+        "명령줄 제어가 꺼져 있습니다. {app}의 {page} → {section} → {setting}에서 켜십시오.",
+    ),
+    (
+        CONTROL_CHANGES_OFF,
+        "명령줄에서 변경하는 기능이 꺼져 있습니다. {app}의 {page} → {section} → {setting}에서 켜십시오.",
+    ),
+    (CTL_STARTING_TOAST, "명령줄 요청에 따라 {name} 시작 중"),
+    (CTL_STOPPING_TOAST, "명령줄 요청에 따라 {name} 중지 중"),
+    (
+        CTL_CANCELLING_TOAST,
+        "명령줄 요청에 따라 {name} 시작 취소 중",
+    ),
+    (
+        CTL_RUNNING_CODE_TOAST,
+        "명령줄 요청에 따라 {name}에서 코드 실행 중",
+    ),
+    (
+        CTL_STOPPING_CODE_TOAST,
+        "명령줄 요청에 따라 {name}에서 실행 중인 코드 중지 중",
+    ),
+    (
+        CTL_EXTENDING_TOAST,
+        "명령줄 요청에 따라 {name} 자동 중지 연장 중",
+    ),
+    (
+        CTL_FORWARDING_TOAST,
+        "명령줄 요청에 따라 {name}의 포트 {port} 포워딩 중",
+    ),
+    (
+        CTL_CLOSING_FORWARD_TOAST,
+        "명령줄 요청에 따라 localhost:{port} 포워딩 닫는 중",
+    ),
+    (
+        CTL_SETTING_AUTO_STOP_TOAST,
+        "명령줄 요청에 따라 {name} 자동 중지 설정 중",
+    ),
+    (
+        CTL_REFRESHING_TOAST,
+        "명령줄 요청에 따라 사용량과 런타임 새로 고치는 중",
+    ),
+    (
+        CTL_SWITCHING_TOAST,
+        "명령줄 요청에 따라 {email}(으)로 전환 중",
+    ),
     (TOAST_OPEN_FOLDER_FAILED_TITLE, "폴더를 열지 못했습니다"),
     (TOAST_SAVE_FAILED_TITLE, "설정을 저장하지 못했습니다"),
     (TOAST_SETTINGS_RESET_TITLE, "설정이 초기화되었습니다"),
@@ -187,9 +253,16 @@ pub(super) const MESSAGES: Messages = &[
     (INSTALL_START, "설치"),
     (INSTALL_RUNNING, "Colab CLI를 설치하는 중…"),
     (INSTALL_CANCELLING, "취소하는 중…"),
-    (INSTALL_DONE, "Colab CLI가 설치되었습니다."),
     (INSTALL_FAILED, "설치하지 못했습니다"),
     (INSTALL_CANCELLED, "설치가 취소되었습니다."),
+    (
+        INSTALL_NOT_FOUND_TITLE,
+        "설치는 완료되었지만 colab을 찾을 수 없습니다",
+    ),
+    (
+        INSTALL_NOT_FOUND_BODY,
+        "이 앱이 찾지 않는 폴더에 설치된 것 같습니다. 위치는 아래 로그에 나와 있을 수 있습니다. 설정의 “Colab CLI 위치”에 colab의 전체 경로를 입력하십시오.",
+    ),
     (SUMMARY_TITLE, "컴퓨팅 단위"),
     (SUMMARY_ACTIVE, "활성 계정: {email}"),
     (SUMMARY_BALANCE, "잔액"),
@@ -481,6 +554,14 @@ pub(super) const MESSAGES: Messages = &[
         ERR_SESSION_LIMIT,
         "이 계정은 이미 허용된 최대 개수인 {limit}개의 런타임을 실행하고 있습니다.",
     ),
+    (
+        ERR_EXTENSION_NOT_DUE,
+        "연장되지 않았습니다. 명령줄에서는 남은 시간이 한 번 연장하는 시간 이하일 때만 자동 중지를 연장할 수 있습니다. 지금 시간을 늘리려면 런타임의 [연장]을 사용하십시오.",
+    ),
+    (
+        ERR_HAS_AUTO_STOP,
+        "설정되지 않았습니다. 이 런타임에는 이미 자동 중지가 있으며, 명령줄에서는 연장으로만 변경할 수 있습니다.",
+    ),
     (ERR_BUSY, "다른 계정 작업이 실행 중입니다."),
     (
         ERR_PROVISION_EXHAUSTED,
@@ -500,6 +581,10 @@ pub(super) const MESSAGES: Messages = &[
         "해당 플러그인은 설치되어 있지 않습니다.",
     ),
     (ERR_PLUGIN_RUN_FAILED, "플러그인이 오류로 중지되었습니다."),
+    (
+        ERR_CODE_FAILED,
+        "코드가 실패했습니다. 종료 코드가 0이 아니었거나 런타임의 다른 무언가가 종료했습니다.",
+    ),
     (ERR_HEALTH_CHECK_FAILED, "서비스가 응답하지 않았습니다."),
     (ERR_GIT_FAILED, "Git 저장소를 다운로드하지 못했습니다."),
     (ERR_INSTALL_FAILED, "Colab CLI를 설치하지 못했습니다."),
@@ -595,6 +680,36 @@ pub(super) const MESSAGES: Messages = &[
         "브라우저나 다른 도구에서 연 런타임입니다. 중지될 때까지 계속 과금되며, 이 앱은 이 런타임을 자동으로 중지하지 않습니다.",
     ),
     (RUNTIME_HIGH_MEM, "고용량 RAM"),
+    (RUNTIME_LOCATION, "위치"),
+    (COUNTRY_AUSTRALIA, "호주"),
+    (COUNTRY_BELGIUM, "벨기에"),
+    (COUNTRY_BRAZIL, "브라질"),
+    (COUNTRY_CANADA, "캐나다"),
+    (COUNTRY_CHILE, "칠레"),
+    (COUNTRY_FINLAND, "핀란드"),
+    (COUNTRY_FRANCE, "프랑스"),
+    (COUNTRY_GERMANY, "독일"),
+    (COUNTRY_HONG_KONG, "홍콩"),
+    (COUNTRY_INDIA, "인도"),
+    (COUNTRY_INDONESIA, "인도네시아"),
+    (COUNTRY_ISRAEL, "이스라엘"),
+    (COUNTRY_ITALY, "이탈리아"),
+    (COUNTRY_JAPAN, "일본"),
+    (COUNTRY_MEXICO, "멕시코"),
+    (COUNTRY_NETHERLANDS, "네덜란드"),
+    (COUNTRY_POLAND, "폴란드"),
+    (COUNTRY_QATAR, "카타르"),
+    (COUNTRY_SAUDI_ARABIA, "사우디아라비아"),
+    (COUNTRY_SINGAPORE, "싱가포르"),
+    (COUNTRY_SOUTH_AFRICA, "남아프리카 공화국"),
+    (COUNTRY_SOUTH_KOREA, "대한민국"),
+    (COUNTRY_SPAIN, "스페인"),
+    (COUNTRY_SWEDEN, "스웨덴"),
+    (COUNTRY_SWITZERLAND, "스위스"),
+    (COUNTRY_TAIWAN, "대만"),
+    (COUNTRY_THAILAND, "태국"),
+    (COUNTRY_UNITED_KINGDOM, "영국"),
+    (COUNTRY_UNITED_STATES, "미국"),
     (RUNTIME_STOPPING, "중지하는 중…"),
     (RUNTIME_FORWARDS, "포워딩된 포트"),
     (RUNTIME_EXTEND_BY, "{time} 연장"),
@@ -630,6 +745,7 @@ pub(super) const MESSAGES: Messages = &[
     (ENDED_TITLE, "최근 종료됨"),
     (ENDED_LINE, "{name} · {email}"),
     (ENDED_USER, "직접 중지했습니다."),
+    (ENDED_COMMAND_LINE, "명령줄에서 중지했습니다."),
     (ENDED_GUARD, "비용 보호에 의해 중지됨: {why}"),
     (
         ENDED_VANISHED,
@@ -810,7 +926,9 @@ pub(super) const MESSAGES: Messages = &[
     (PLUGINS_LOADING, "플러그인을 불러오는 중…"),
     (PLUGIN_BUILT_IN, "기본 제공"),
     (PLUGIN_OFF, "사용 안 함"),
+    (PLUGIN_UNLOADABLE, "불러오기 실패"),
     (PLUGIN_ENABLED, "사용"),
+    (PLUGIN_ON_OVERVIEW, "개요에 표시"),
     (PLUGIN_OPEN, "열기"),
     (
         PLUGIN_BUILT_IN_REMOVE,
@@ -822,6 +940,7 @@ pub(super) const MESSAGES: Messages = &[
         PLUGIN_INSTALL_HINT,
         "이 컴퓨터의 폴더나 Git URL에서 설치합니다. 설치하기 전에 플러그인이 하는 일을 확인할 수 있습니다.",
     ),
+    (PLUGIN_COMMUNITY, "커뮤니티 플러그인"),
     (PLUGIN_SOURCE, "폴더 또는 Git URL"),
     (
         PLUGIN_SOURCE_PLACEHOLDER,
@@ -919,6 +1038,10 @@ pub(super) const MESSAGES: Messages = &[
         RUN_LOG_SKIPPED,
         "로그의 일부는 여기에 표시되지 않습니다. 스크립트가 앱이 읽는 속도보다 빠르게 기록했기 때문입니다. 전체 로그는 런타임의 {path}에 있습니다.",
     ),
+    (
+        RUN_LOG_WITHHELD,
+        "여기에는 로그를 표시하지 않습니다. 런타임이 이 배포에 전달된 비밀 값을 더 이상 알지 못해 숨길 수 없기 때문입니다. 전체 로그는 런타임의 {path}에 있습니다.",
+    ),
     (RUN_OUTPUTS, "세부 정보"),
     (RUN_READY, "준비되었습니다. 주소는 아래에 있습니다."),
     (RUN_FAILED, "배포하지 못했습니다"),
@@ -947,6 +1070,10 @@ pub(super) const MESSAGES: Messages = &[
         "취소하면 스크립트는 중지되지만 세션은 계속 실행됩니다.",
     ),
     (RUN_READY_TOAST, "“{name}” 준비 완료"),
+    (
+        RUN_REATTACHED_TOAST,
+        "{session}에 다시 연결했습니다: “{name}”",
+    ),
     (RUN_BANNER_RUNNING, "“{name}” 실행 중입니다."),
     (RUN_BANNER_READY, "“{name}” 준비가 완료되었습니다."),
     (RUN_BANNER_FAILED, "“{name}” 실행에 실패했습니다."),
@@ -984,10 +1111,10 @@ pub(super) const MESSAGES: Messages = &[
         "추정치입니다. 최종 선택은 할당받은 GPU에 따라 런타임이 합니다.",
     ),
     // Overview quick deploy
-    (DEPLOY_TITLE, "모델 배포"),
+    (DEPLOY_TITLE, "빠른 배포"),
     (
         DEPLOY_SUBTITLE,
-        "런타임 시작부터 모델 서비스까지 한 번에 진행합니다.",
+        "런타임 시작부터 준비까지 한 번에 진행합니다.",
     ),
     (DEPLOY_ACTION, "배포"),
     // Fix round
@@ -1075,7 +1202,7 @@ pub(super) const MESSAGES: Messages = &[
     (UPDATE_AUTO, "자동으로 업데이트 확인"),
     (
         UPDATE_AUTO_HINT,
-        "하루에 한 번 GitHub에 확인하며, 앱 버전 외에는 아무것도 보내지 않습니다.",
+        "앱을 시작할 때마다, 그리고 실행 중에는 하루에 한 번 GitHub에 확인하며, 앱 버전 외에는 아무것도 보내지 않습니다.",
     ),
     (
         UPDATE_NOTICE_TITLE,
@@ -1277,5 +1404,55 @@ pub(super) const MESSAGES: Messages = &[
     (
         PROV_RATE_PUBLISHED,
         "다른 사용자가 공개한 값입니다. 앱이 측정하면 그 값으로 바뀝니다.",
+    ),
+    (SETTINGS_SPONSOR_TITLE, "후원"),
+    (
+        SETTINGS_SPONSOR_DESCRIPTION,
+        "Colab Playground는 무료 오픈 소스 소프트웨어입니다. GitHub에서 후원하면 개발을 계속 이어 가는 데 도움이 됩니다.",
+    ),
+    (SETTINGS_SPONSOR, "GitHub에서 후원하기"),
+    (PLUGIN_NEEDS_DRIVE, "Google 드라이브(배포할 때 연결한 경우)"),
+    (RUN_DRIVE_TITLE, "Google 드라이브"),
+    (RUN_DRIVE_SWITCH, "Google 드라이브 연결"),
+    (
+        RUN_DRIVE_ON,
+        "플러그인이 시작되기 전에 브라우저에서 액세스를 허용합니다. 런타임이 중지될 때까지 그 위의 모든 코드(이 플러그인 포함)가 드라이브의 모든 항목을 읽고, 변경하고, 삭제할 수 있습니다.",
+    ),
+    (
+        RUN_DRIVE_ON_CONNECTED,
+        "이 세션에는 이미 드라이브가 연결되어 있어서, 그 후에 연결이 끊기지 않았다면 플러그인이 다시 묻지 않고 폴더를 받습니다.",
+    ),
+    (RUN_DRIVE_OFF, "플러그인이 Google 드라이브 없이 실행됩니다."),
+    (
+        RUN_DRIVE_OFF_CONNECTED,
+        "이 세션에는 이미 드라이브가 연결되어 있어서, 이 설정을 꺼도 플러그인이 드라이브에 접근할 수 있습니다.",
+    ),
+    (
+        RUN_TARGET_DRIVE,
+        "{name}에 Google 드라이브가 연결되어 있습니다. 중지될 때까지 그 위의 모든 코드(이 플러그인 포함)가 드라이브의 모든 항목을 읽고, 변경하고, 삭제할 수 있습니다.",
+    ),
+    (RUN_DRIVE_CONNECTING, "Google 드라이브를 연결하는 중…"),
+    (
+        RUN_DRIVE_CONSENT,
+        "승인 페이지를 열어 {email}(으)로 액세스를 허용한 다음, 여기로 돌아와 [계속]을 클릭하세요. Colab은 약 2분 동안 기다립니다.",
+    ),
+    (
+        RUN_DRIVE_MISSED,
+        "Colab이 드라이브 액세스 권한을 받지 못했습니다. 승인 페이지에서 {email}(으)로 액세스를 허용한 다음 [계속]을 클릭하세요.",
+    ),
+    (RUN_DRIVE_OPEN, "승인 페이지 열기"),
+    (RUN_DRIVE_CONTINUE, "계속"),
+    (
+        RUN_DRIVE_CONNECTED,
+        "런타임이 중지될 때까지 연결됩니다. 플러그인은 {folder}에서 파일을 찾습니다.",
+    ),
+    (RUNTIME_DRIVE, "드라이브 연결됨"),
+    (
+        RUNTIME_DRIVE_HINT,
+        "이 런타임에는 중지될 때까지 Google 드라이브가 연결되어 있습니다. 그 위의 모든 코드가 드라이브의 모든 항목을 읽고, 변경하고, 삭제할 수 있습니다.",
+    ),
+    (
+        ERR_DRIVE_NOT_CONNECTED,
+        "Google 드라이브를 연결하지 못했습니다.",
     ),
 ];

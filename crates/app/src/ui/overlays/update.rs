@@ -281,6 +281,9 @@ fn working(
         ),
         Layer::Overlay.close(handle),
     )
+    // A click outside is easily made by accident, or only to bring the window forward, and as
+    // a cancel it would throw the download away. Cancel and Escape still cancel.
+    .held()
     .child(tagged(format!("update-phase {name}"), body))
     .action(move |_| {
         tagged(

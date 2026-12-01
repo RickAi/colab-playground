@@ -1,5 +1,5 @@
 //! Settings: language and appearance (live and persisted), the policy defaults for new
-//! runtimes, where the CLI lives, and build information.
+//! runtimes, where the CLI lives, control from the command line, and build information.
 
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant, CopyButton},
@@ -12,18 +12,19 @@ use ely_gpui_component::{
     typography::{Caption, MiddleEllipsis},
 };
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div,
+    App, Div, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
 };
 
 use colab_playground_core::updater::SelfUpdate;
 
 use crate::{
+    backend::Build,
     i18n::{keys, tr, tr_args},
     route::Route,
     settings::LanguagePref,
-    state::{AppState, appearance_pref, ely_appearance},
-    ui::{Inputs, overlays::unsupported_reason, tagged},
+    state::{AppState, SettingsFocus, appearance_pref, ely_appearance},
+    ui::{Inputs, metrics, overlays::unsupported_reason, tagged},
 };
 
 pub const LANGUAGE_SELECTOR: &str = "settings-language";
@@ -51,16 +52,81 @@ pub fn language_label(pref: LanguagePref, state: &AppState, cx: &App) -> SharedS
 }
 
 pub fn render(state: &AppState, handle: &Entity<AppState>, inputs: &Inputs, cx: &App) -> Page {
+    let focus = state.settings_focus();
+    // Moved rather than repeated: each path field is one text input, drawn in one place.
+    let host_first = focus == Some(SettingsFocus::Host);
+    let host = || super::defaults::host_section(state, handle, inputs, cx);
     super::page(Route::Settings, keys::SETTINGS_SUBTITLE, cx)
         .children(
-            state
-                .settings_focus()
+            (focus == Some(SettingsFocus::Limit))
                 .then(|| super::defaults::limit_focus(state, handle, cx)),
         )
+        .children(host_first.then(host))
         .child(general(state, handle, cx))
         .child(super::defaults::defaults_section(state, handle, cx))
-        .child(super::defaults::host_section(state, handle, inputs, cx))
+        .children((!host_first).then(host))
+        .child(control(state, handle, cx))
         .child(about(state, handle, cx))
+}
+
+pub const CONTROL_SELECTOR: &str = "settings-cli-control";
+pub const CONTROL_CHANGES_SELECTOR: &str = "settings-cli-changes";
+/// Selector around the program row's control (path and copy).
+pub const PROGRAM_SELECTOR: &str = "settings-cli-program";
+pub const PROGRAM_PATH_SELECTOR: &str = "settings-cli-program-path";
+pub const PROGRAM_COPY_SELECTOR: &str = "settings-cli-program-copy";
+
+/// Whether `colab-playground ctl` may read what the app shows, and whether it may also start
+/// and stop runtimes: a second step, off while reading is. Then the file to run it with, since
+/// nothing puts a `colab-playground` command on `PATH`.
+fn control(state: &AppState, handle: &Entity<AppState>, cx: &App) -> impl IntoElement {
+    let (toggle, toggle_changes) = (handle.clone(), handle.clone());
+    let program = colab_playground_core::host::current_program().ok();
+    SettingsSection::new(tr(cx, keys::SETTINGS_CONTROL_SECTION_TITLE))
+        .description(tr(cx, keys::SETTINGS_CONTROL_SECTION_DESCRIPTION))
+        .row(
+            SettingsRow::new(tr(cx, keys::SETTINGS_CONTROL_TITLE))
+                .description(tr(cx, keys::SETTINGS_CONTROL_DESCRIPTION))
+                .control(tagged(
+                    CONTROL_SELECTOR,
+                    Switch::new(CONTROL_SELECTOR, state.allows_cli_control())
+                        .name(tr(cx, keys::SETTINGS_CONTROL_TITLE))
+                        .on_change(move |on, _, cx| {
+                            toggle.update(cx, |state, cx| state.set_cli_control(on, cx))
+                        }),
+                )),
+        )
+        .row(
+            SettingsRow::new(tr(cx, keys::SETTINGS_CONTROL_CHANGES_TITLE))
+                .description(tr(cx, keys::SETTINGS_CONTROL_CHANGES_DESCRIPTION))
+                .control(tagged(
+                    CONTROL_CHANGES_SELECTOR,
+                    Switch::new(CONTROL_CHANGES_SELECTOR, state.allows_cli_changes())
+                        .name(tr(cx, keys::SETTINGS_CONTROL_CHANGES_TITLE))
+                        .disabled(!state.allows_cli_control())
+                        .on_change(move |on, _, cx| {
+                            toggle_changes.update(cx, |state, cx| state.set_cli_changes(on, cx))
+                        }),
+                )),
+        )
+        .when_some(program, |section, program| {
+            section.row(
+                SettingsRow::new(tr(cx, keys::SETTINGS_CONTROL_PROGRAM_TITLE))
+                    .description(tr(cx, keys::SETTINGS_CONTROL_PROGRAM_DESCRIPTION))
+                    .control(tagged(
+                        PROGRAM_SELECTOR,
+                        path_with_copy(
+                            PROGRAM_PATH_SELECTOR,
+                            PROGRAM_COPY_SELECTOR,
+                            program.display().to_string(),
+                            cx,
+                        )
+                        // As wide as the other path fields in Settings, so the description keeps
+                        // room beside a path as long as a download's.
+                        .max_w(metrics::path_field_width(cx.theme())),
+                    )),
+            )
+        })
 }
 
 fn general(state: &AppState, handle: &Entity<AppState>, cx: &App) -> impl IntoElement {
@@ -124,43 +190,28 @@ fn about(state: &AppState, handle: &Entity<AppState>, cx: &App) -> impl IntoElem
         )
         .row(SettingsRow::new(tr(cx, keys::SETTINGS_PROJECT_TITLE)).control(project_link()))
         .row(feedback_row(cx))
+        .row(sponsor_row(cx))
         .row(updates_row(state, handle, cx))
         .row(auto_check_row(state, handle, cx))
-        .row(
-            SettingsRow::new(tr(cx, keys::SETTINGS_BACKEND_TITLE))
-                .description(tr(cx, keys::SETTINGS_BACKEND_DESCRIPTION))
-                .control(backend),
-        )
+        // Only a build with demo data has a backend to choose (release downloads have none).
+        .when(Build::CURRENT.mock, |section| {
+            section.row(
+                SettingsRow::new(tr(cx, keys::SETTINGS_BACKEND_TITLE))
+                    .description(tr(cx, keys::SETTINGS_BACKEND_DESCRIPTION))
+                    .control(backend),
+            )
+        })
         .row(SettingsRow::new(tr(cx, keys::SETTINGS_FILE_TITLE)).control(file))
 }
 
-/// The settings file's path cut in the middle to the room there is (whole on hover), with
-/// copy and "Open folder". It drops under the row's title when the row is narrow.
+/// The settings file's path with copy and "Open folder". It drops under the row's title when the
+/// row is narrow.
 fn settings_file(path: String, handle: &Entity<AppState>, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
     let open = handle.clone();
     tagged(
         FILE_SELECTOR,
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .max_w(theme.container_width(ContainerSize::Sm))
-            .child(
-                div()
-                    .id(FILE_PATH_SELECTOR)
-                    .debug_selector(|| FILE_PATH_SELECTOR.into())
-                    .min_w_0()
-                    .font_family(theme.mono_family.clone())
-                    .text_size(theme.text_size(TextSize::Sm))
-                    .tooltip(Tooltip::text(path.clone()))
-                    .child(MiddleEllipsis::new(path.clone())),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .child(CopyButton::new("settings-file-copy", path)),
-            )
+        path_with_copy(FILE_PATH_SELECTOR, "settings-file-copy", path, cx)
+            .max_w(cx.theme().container_width(ContainerSize::Sm))
             .child(
                 tagged(
                     OPEN_FOLDER_SELECTOR,
@@ -175,6 +226,32 @@ fn settings_file(path: String, handle: &Entity<AppState>, cx: &App) -> impl Into
                 .flex_none(),
             ),
     )
+}
+
+/// A path cut in the middle to the room there is (whole on hover), then a button that copies
+/// all of it. The caller caps its width.
+fn path_with_copy(
+    path_selector: &'static str,
+    copy_selector: &'static str,
+    path: String,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .id(path_selector)
+                .debug_selector(|| path_selector.into())
+                .min_w_0()
+                .font_family(theme.mono_family.clone())
+                .text_size(theme.text_size(TextSize::Sm))
+                .tooltip(Tooltip::text(path.clone()))
+                .child(MiddleEllipsis::new(path.clone())),
+        )
+        .child(tagged(copy_selector, CopyButton::new(copy_selector, path)).flex_none())
 }
 
 pub const UPDATE_CHECK_SELECTOR: &str = "update-check";
@@ -327,5 +404,20 @@ fn feedback_row(cx: &App) -> SettingsRow {
                 .size(ControlSize::Sm)
                 .icon(IconName::ExternalLink)
                 .on_click(move |_, _, cx| cx.open_url(&url)),
+        ))
+}
+
+pub const SPONSOR_LINK_SELECTOR: &str = "about-sponsor";
+
+/// Sponsoring lives here only: the prompt asks for what costs nothing.
+fn sponsor_row(cx: &App) -> SettingsRow {
+    SettingsRow::new(tr(cx, keys::SETTINGS_SPONSOR_TITLE))
+        .description(tr(cx, keys::SETTINGS_SPONSOR_DESCRIPTION))
+        .control(tagged(
+            SPONSOR_LINK_SELECTOR,
+            Button::new(SPONSOR_LINK_SELECTOR, tr(cx, keys::SETTINGS_SPONSOR))
+                .size(ControlSize::Sm)
+                .icon(IconName::Heart)
+                .on_click(|_, _, cx| cx.open_url(crate::state::SPONSOR_PAGE)),
         ))
 }

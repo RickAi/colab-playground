@@ -4,7 +4,8 @@ A plugin turns a script into a one-click action on a Colab runtime: the app
 shows a form generated from the manifest, provisions (or reuses) a session,
 uploads the script, starts it detached on the VM, renders its progress, and
 forwards the ports it declares. The bundled `plugins/llama-cpp/` is a complete
-example.
+example. Plugins by others are listed in
+[COMMUNITY_PLUGINS.md](COMMUNITY_PLUGINS.md), which says how to add yours.
 
 **A plugin never runs anything on the user's machine.** The host only reads the
 manifest and uploads the script; the script runs on the user's paid Colab
@@ -19,7 +20,9 @@ my-plugin/
 ```
 
 Only `plugin.toml` and the script are installed; other files are ignored.
-Symlinks are rejected and the script must be inside the directory.
+Symlinks are rejected and the script must be inside the directory. Installed
+from a Git URL, the directory is the repository's root on its default branch,
+so a repository holds one plugin.
 
 ## Manifest (`api = 1`)
 
@@ -119,6 +122,7 @@ map to the same name are rejected. Missing optional inputs are simply absent.
 | `PLUGIN_STATUS_FILE` | `$PLUGIN_RUN_DIR/status.json` |
 | `PLUGIN_HEARTBEAT` | heartbeat file read by the VM watchdog |
 | `PLUGIN_HF_TOKEN` | the user's saved Hugging Face token, only with `needs = ["hf_token"]` and only if one is saved |
+| `PLUGIN_DRIVE_DIR` | the folder holding the user's Google Drive files (`/content/drive/MyDrive`), only with `needs = ["drive"]` and only when the user connected Drive for the run |
 
 `.py` scripts run with the VM's Python (`python -u`), `.sh` scripts with
 `bash`. stdout and stderr go to `$PLUGIN_RUN_DIR/run.log`, which the app
@@ -134,8 +138,22 @@ from the kernel, so it survives dropped connections.
 | name | effect |
 |---|---|
 | `hf_token` | `PLUGIN_HF_TOKEN` is set when the user has saved a Hugging Face token on the Plugins page. Treat it as optional. |
+| `drive` | The run form offers to connect the user's Google Drive, off until the user turns it on ([Google Drive](#google-drive)). `PLUGIN_DRIVE_DIR` is set when it is connected. Treat it as optional. |
 
 Unknown capability names are rejected.
+
+### Google Drive
+
+- **Connecting.** Before the script starts, the app has Colab mount the user's Drive on the
+  runtime. When Colab needs the user's consent, the run view shows Google's consent page and
+  waits until the user says they allowed access. A runtime that has Drive connected already is not
+  asked again.
+- **On the runtime.** Drive stays connected until the runtime stops, and every process on the
+  runtime can read, change and delete everything in it: later runs there of any plugin too, which
+  the run form says when such a session is picked.
+- **Writes.** Files written to the folder reach Drive in the background, so a runtime that stops
+  right after writing can lose them. `from google.colab import drive; drive.flush_and_unmount()`
+  pushes every change and then unmounts Drive.
 
 ## Status protocol
 
@@ -164,6 +182,12 @@ wait and offers the declared endpoints as tunnels. The process may (and for
 servers should) keep running after `ready`. `failed` ends the run with your
 `message`. If the process exits without writing `ready` or `failed`, the run
 is reported as failed.
+
+A run outlives the app: closing the app during a run, or after it, leaves the
+script running. When the app starts again it follows the latest such run on
+the active account the same way, reading `status.json` and `run.log` from the
+start, and offers the endpoints again once the run is `ready`. Keep both files
+in the run directory for as long as the script runs.
 
 ## Heartbeat and idle shutdown
 
@@ -205,11 +229,19 @@ then whenever `/slots` reports a request in progress.
     failure is shown as a warning in the run log without stopping the run.
   - On the VM the value is in your script's environment. Do not print it, and do
     not pass it on the command line of child processes.
+  - The kernel keeps the values only to hide them in what the polls print. If it
+    lost them (it restarted) and the app no longer knows them either (it was
+    started again since the run began), the polls print nothing your script
+    wrote, only the run's state: the app follows the run to its end but shows
+    neither its log nor its status message.
 - **Validation.** Manifests are validated strictly (types, ids, ports, paths),
   and so are input values (types, options, ranges, `owner/name` repo ids).
 - **No privileges.** A plugin gets no access to the user's accounts, tokens or
   files. It only receives the inputs the user typed and the capabilities it
-  declared.
+  declared. Google Drive is the exception: once the user connects it for a run
+  of a plugin that declares `drive`, every process on that runtime can read,
+  change and delete it until the runtime stops, later runs of plugins that do
+  not declare `drive` included ([Google Drive](#google-drive)).
 
 ## Testing a plugin
 
@@ -218,5 +250,6 @@ then whenever `/slots` reports a request in progress.
 - Run the script on a cheap CPU or T4 session first; `run.log` and
   `status.json` are in the run directory on the VM.
 - In mock mode (`--mock`, the default for debug builds) runs are simulated stage
-  by stage from your manifest. This checks the form and stage labels without a
-  VM. Install from a folder there; Git URLs are not simulated.
+  by stage from your manifest, connecting Google Drive included. This checks the
+  form and stage labels without a VM. Install from a folder there; Git URLs are
+  not simulated.

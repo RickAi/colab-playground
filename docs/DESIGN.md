@@ -48,6 +48,13 @@ Goals
   targeting + retry, list, stop), port forwarding, cost guards.
 - Plugins: everything beyond the Colab core is a plugin. `llama-cpp` is bundled.
 - A mock backend drives the whole UI without WSL, the CLI or a Google account.
+- Control from the command line: `colab-playground ctl` lets scripts and AI agents read what the
+  running app shows, and start, stop and extend runtimes, set an auto-stop on one that has none,
+  forward their ports, run code on them, refresh what the app shows and switch accounts through
+  it. It asks the copy of the app that owns the state and never builds a backend of its own, so
+  what it reads and does is what the window shows. It is off until the user turns it on in
+  Settings, and changes need a second permission of their own
+  ([what comes next](ROADMAP.md#headless-control)).
 
 Non-goals (v1)
 
@@ -62,16 +69,35 @@ Non-goals (v1)
 
 They apply to every contributor and agent.
 
-1. **Never run a real `colab` command that touches the account or a runtime** during development
-   or tests: nothing that authenticates, lists, creates, stops, executes or changes credentials
-   (`sessions` prunes local state; most subcommands trigger an update check). The only real
-   invocations allowed are `colab help [CMD]` and `colab version`, which do neither. The CLI is
-   open source (github.com/googlecolab/google-colab-cli, installed version 0.8.0): read it
-   instead of experimenting. Do not use the `colab-operator` skill to try things.
+1. **A real `colab` command spends compute units and changes real state, so an agent runs one
+   only with the user's approval, and whoever runs one cleans up after it.** An agent asks before
+   the first one a task needs, saying what it will run and on which hardware; a yes covers that
+   task only. Afterwards it tells the user what ran and that every runtime it started is gone.
+   Prefer a CPU runtime, stop every runtime you start, and confirm with `colab sessions` that it
+   is gone. No test runs a real `colab` (rules 3 and 4). The CLI is open source
+   (github.com/googlecolab/google-colab-cli, installed version 0.8.0), and its source answers
+   most questions without a runtime.
+   - Pass one throw-away state file (`--config`) to every command: `sessions` prunes from the
+     state file it is given every record the signed-in account does not hold, the app keeps one
+     such file per account, and `stop` of a name its file does not know prints "not found" and
+     exits 0.
+   - List `colab sessions` before `new`, and before a `colab ssh` that can create a runtime
+     ([COLAB_NOTES.md](COLAB_NOTES.md#colab-ssh) says which). Each can fail after allocating a
+     runtime, which then shows as a new `[?]` that `stop` cannot name: release it from the app's
+     Sessions page, or as [COLAB_NOTES.md](COLAB_NOTES.md#the-clis-state---config) describes.
+   - The signed-in account must not change from the first `colab sessions` to the last: the CLI
+     keeps one token for the whole machine, not one per state file, and the app swaps it when the
+     user switches accounts. If `colab whoami` shows that it changed anyway, do not `stop` under
+     the other account: release the runtime from the app's Sessions page, which lists the
+     runtimes of every saved account, or, for an account the app has not saved, sign the CLI back
+     in to it and clean up from there.
 2. Debug builds default to the **mock** backend. The real backend needs `--real` (or
    `COLAB_PLAYGROUND_BACKEND=real`). Release builds default to real; `--mock` forces mock.
-   The app on the real backend runs real `colab` commands, so an agent starts it there only when
-   asked to.
+   Release downloads are built without the mock and run only the real backend. A build without
+   the mock refuses every request for demo data instead of falling back to real, and a debug
+   build without it starts only with `--real`.
+   The app on the real backend acts on the user's own accounts, state files and runtimes, not on
+   throw-away ones, so an agent starts it there only when asked to.
 3. No test may spawn `wsl.exe`, except the `#[ignore]`d Windows smoke tests of the WSL bridge
    (`wsl_smoke`), which only run `printf`/`cat` round trips and never name `colab`.
 4. The real backend is tested only against the **fake CLI** (`crates/core/tests/fake/`), on unix.
@@ -89,15 +115,46 @@ Properties the code must keep. A change that breaks one is wrong even if every t
   non-secret output. The CLI's active token is never cleared without a backup that can be
   restored.
 - **The app never writes a secret to its files or logs**, and masks the ones it knows in what it
-  shows.
+  shows. The one exception is the control endpoint's token (below), which a client can only get
+  from a file.
 - **Plugins never execute anything on the user's machine.** A plugin is a manifest plus a script
   that runs on the runtime.
 - **User-controlled values reach scripts as environment variables or arguments**, never
-  interpolated into script text.
+  interpolated into script text. A script itself, a plugin's or code that `exec` runs, goes to
+  the runtime as base64, is written to a file there and runs from it, never as part of the
+  snippet that carries it.
 - **The user's `~/.ssh/config` is never edited.**
 - **Auto-stop is set on the runtime itself whenever it can be**, because a timer in the app dies
   with the app. When a stop only holds while the app is open, the app says so.
 - **Unknown usage is never treated as zero.** A failed fetch marks the data stale.
+- **One process owns a state**: the real backend's data folder, or the mock's config folder.
+  Core keeps the credential slot lock, the ledger, the session cap and the tunnels in memory, so
+  a second process on the same data would corrupt them. A second launch for the same state
+  brings the owner's window forward and exits, and `ctl` only asks the owner. An owner that
+  ended, however it ended, does not block the next start. Where the folder cannot be locked at
+  all, the app still starts, but without a control endpoint.
+- **The control endpoint is reachable only from this computer and only by this user, and never
+  returns a secret.** It listens on loopback only. A request without the owner's token, which is
+  kept in a file only the user can read, gets nothing. The token is never on a command line or in
+  a log. Answers hold what the window shows, never a token, key or password. The output of code
+  that `exec` runs comes back as the code wrote it: that code can read anything on its runtime,
+  and what it prints is up to whoever runs it.
+- **The command line changes things only through the window's own paths, and only when
+  allowed.** Allowing it to read never allows it to change anything. A command that changes
+  something answers with what it would do and changes nothing unless `--yes` is given. No option
+  loosens a cost guard: a runtime it starts gets the Defaults and the limits, which only the
+  window changes, an extension adds what the window's Extend adds, nothing a caller chooses
+  beyond that, and an auto-stop it sets is the one the window's "Set auto-stop" puts, on a
+  runtime that has none. It never cancels an auto-stop. An extension it asks for is refused
+  while more than that is left before the auto-stop, so extensions never pile up: the command
+  line never puts an auto-stop more than two extensions away. A change that cannot happen now
+  (the app busy starting, closing, updating or changing accounts) is refused, not queued. A
+  request whose client stopped waiting before the app began on it is left undone. Once an
+  operation has begun, a client that goes away cancels nothing: it ends on its own or when it is
+  cancelled by name. Running code on a runtime is the one change with no counterpart in the
+  window: it runs there as a plugin's script does, never on this computer, and the code can
+  change anything on that runtime, even end what stops the runtime with the app closed; the stops
+  that the app makes itself while it runs still hold.
 - **The number of sessions the app creates is capped**, so a retry loop cannot fan out into many
   billed VMs.
 - **The app replaces itself only when the user asks, and only with a download whose signature

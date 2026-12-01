@@ -59,6 +59,8 @@ pub enum Op {
     Forward(u64),
     /// Closing a forward (keyed by tunnel id).
     CloseForward(u64),
+    /// Starting, reading or stopping code run on a runtime (keyed by its operation).
+    Code(u64),
     Plugins,
     /// Checking a plugin folder or Git URL before installing.
     InspectPlugin,
@@ -149,6 +151,11 @@ impl Ops {
 
     pub(crate) fn any(&self) -> bool {
         !self.running.is_empty()
+    }
+
+    /// Whether a call of an `Op` that `matches` runs (for the keyed ones, on any key).
+    pub(crate) fn any_of(&self, matches: impl Fn(Op) -> bool) -> bool {
+        self.running.keys().any(|op| matches(*op))
     }
 
     pub(crate) fn pausing_poll(&self) -> bool {

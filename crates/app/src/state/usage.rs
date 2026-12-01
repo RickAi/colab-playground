@@ -186,13 +186,20 @@ impl AppState {
     /// so a listing under way then, which may have begun before the click, is followed by one
     /// more.
     pub fn refresh_usage(&mut self, manual: bool, cx: &mut Context<Self>) {
-        self.fetch_usage(manual, manual, cx);
+        self.fetch_usage(manual, manual, None, cx);
     }
 
     /// Fetches usage after a change. The caller asks for the listing that change needs, so the
     /// one after usage asks for no other.
     pub(crate) fn refresh_usage_after_change(&mut self, cx: &mut Context<Self>) {
-        self.fetch_usage(true, false, cx);
+        self.fetch_usage(true, false, None, cx);
+    }
+
+    /// [`Self::refresh_usage`] as the user asks for it, for the command-line operation
+    /// `operation`, which follows the fetch and the listing after it. The caller has checked
+    /// that the CLI is set up and that no fetch runs, so this one begins.
+    pub(super) fn refresh_usage_for(&mut self, operation: String, cx: &mut Context<Self>) {
+        self.fetch_usage(true, true, Some(operation), cx);
     }
 
     /// What a runtime with `spec`'s hardware burned when it was last measured, and the
@@ -206,7 +213,13 @@ impl AppState {
         Some((rate.reading, self.usage.now?))
     }
 
-    fn fetch_usage(&mut self, manual: bool, relist: bool, cx: &mut Context<Self>) {
+    fn fetch_usage(
+        &mut self,
+        manual: bool,
+        relist: bool,
+        operation: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.cli_installed() {
             return;
         }
@@ -287,6 +300,10 @@ impl AppState {
                     state.usage.rates = rates;
                     state.usage.now = Some(now);
                     state.usage.error = None;
+                    // Before the round's stops ask for a listing of their own: that one counts.
+                    if let Some(id) = &operation {
+                        state.operation_usage_back(id);
+                    }
                     match report {
                         Some(Ok(report)) => state.apply_guard(report, cx),
                         Some(Err(error)) if error.is(ErrorKind::Busy) => {}
@@ -301,6 +318,9 @@ impl AppState {
                     } else {
                         state.poll_runtimes(cx);
                     }
+                    if operation.is_some() {
+                        state.operations_listed(None, None);
+                    }
                     cx.notify();
                 }
                 Err(error) if error.is(ErrorKind::Busy) && !manual => {
@@ -308,6 +328,9 @@ impl AppState {
                 }
                 Err(error) => {
                     log::warn!("usage: refresh failed: {error}");
+                    if let Some(id) = &operation {
+                        state.operation_ended(id, Err(&error));
+                    }
                     state.usage.error = Some(error);
                 }
             },
@@ -328,7 +351,7 @@ impl AppState {
             // A provisioning progress shows how long Colab has not answered.
             cx.notify();
         }
-        // The update check needs no account; its own daily cadence decides whether it asks.
+        // The update check needs no account; it decides itself whether it still has to ask.
         self.maybe_check_updates(cx);
         let signing_in = matches!(self.dialog, Some(AccountDialog::Add(_)));
         let has_accounts = self

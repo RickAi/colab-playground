@@ -15,7 +15,10 @@ use ely_gpui_component::{
     theme::{ActiveTheme, TextSize},
     typography::{Caption, MiddleEllipsis, Paragraph},
 };
-use gpui::{AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, div};
+use gpui::{
+    AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, div,
+    prelude::FluentBuilder as _,
+};
 
 use crate::{
     format,
@@ -57,11 +60,19 @@ pub fn render(
 }
 
 fn add(phase: &AddPhase, handle: &Entity<AppState>, inputs: &Inputs, cx: &App) -> AnyElement {
+    // Closing rolls a started sign-in back. A click outside is easily made on coming back from
+    // the browser, often only to bring the window forward, so it does not close the dialog
+    // then; Cancel and Escape still do.
+    let started = matches!(
+        phase,
+        AddPhase::Starting | AddPhase::Code { .. } | AddPhase::Submitting { .. }
+    );
     let dialog = Dialog::new(
         "add-account",
         tr(cx, keys::ADD_TITLE),
         Layer::Dialog.close(handle),
-    );
+    )
+    .when(started, Dialog::held);
     let cancel_label = tr(cx, keys::ACTION_CANCEL);
     let continue_label = tr(cx, keys::ADD_CONTINUE);
     let submit_label = tr(cx, keys::ADD_SUBMIT);

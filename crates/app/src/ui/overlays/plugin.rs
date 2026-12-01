@@ -61,7 +61,10 @@ pub(super) fn install(
         move |_| Layer::Overlay.cancel_button(cancel, handle)
     };
     match prompt {
+        // Closing stops the check, and a Git source would be fetched all over again: a click
+        // outside, easily made by accident, does not close it. Cancel and Escape still do.
         InstallPrompt::Checking => dialog
+            .held()
             .child(busy_line("plugin-checking", tr(cx, keys::PLUGIN_CHECKING)))
             .action(cancel_action)
             .into_any_element(),
@@ -101,6 +104,7 @@ pub(super) fn install(
                 .iter()
                 .map(|need| match need {
                     Capability::HfToken => tr(cx, keys::PLUGIN_NEEDS_HF_TOKEN).to_string(),
+                    Capability::Drive => tr(cx, keys::PLUGIN_NEEDS_DRIVE).to_string(),
                 })
                 .collect();
             let ports: Vec<String> = manifest

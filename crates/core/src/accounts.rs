@@ -14,6 +14,7 @@
 //! A pending backup is never overwritten, and `status` reports it so an
 //! interrupted add can be rolled back on the next start.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -24,6 +25,7 @@ use crate::cli::find_result;
 use crate::clock::{CancelToken, serde_secs};
 use crate::error::{Error, ErrorKind, Result};
 use crate::host::{Host, ScriptRequest, tail};
+use crate::outside::CliSession;
 use crate::usage::{Usage, UsageSnapshot};
 
 /// Source of the account helper, embedded at build time.
@@ -263,8 +265,10 @@ pub struct Helper {
 
 /// Starts the helper: a fixed loader reads `<len>\n<source>` from stdin and
 /// executes it, leaving the rest of stdin for values such as secrets (which
-/// therefore never appear in argv or the environment).
-const RUN_HELPER: &str = r#"exec "$CPG_PY" -c 'import sys
+/// therefore never appear in argv or the environment). `-P` keeps the working
+/// directory out of the module path, where a file such as `json.py` would stand
+/// in for the module of that name.
+const RUN_HELPER: &str = r#"exec "$CPG_PY" -P -c 'import sys
 n = int(sys.stdin.buffer.readline())
 src = sys.stdin.buffer.read(n)
 exec(compile(src, "account_helper.py", "exec"), {"__name__": "__main__"})' "$@""#;
@@ -487,6 +491,18 @@ impl Helper {
         Ok(out)
     }
 
+    /// `cli-sessions <endpoint>…`: the runtimes among `endpoints` that a user started with the
+    /// Colab CLI, by endpoint, with their names in its default state file and when it reported
+    /// them ready. Reads local files only.
+    pub fn cli_sessions(
+        &self,
+        endpoints: &[String],
+        cancel: &CancelToken,
+    ) -> Result<BTreeMap<String, CliSession>> {
+        let v = self.call("cli-sessions", endpoints, cancel)?;
+        Ok(crate::outside::parse_cli_sessions(&v, endpoints))
+    }
+
     /// `unassign <id> <endpoint>`: releases a runtime of any saved account.
     pub fn unassign(&self, id: &AccountId, endpoint: &str, cancel: &CancelToken) -> Result<()> {
         self.call(
@@ -559,6 +575,9 @@ pub struct RemoteAssignment {
     /// `DEFAULT` / `GPU` / `TPU`.
     pub variant: String,
     pub high_mem: bool,
+    /// Google Cloud region, when the runtime's proxy host names one.
+    #[serde(default)]
+    pub region: Option<String>,
 }
 
 impl RemoteAssignment {
@@ -582,6 +601,11 @@ impl RemoteAssignment {
                 .get("shape")
                 .and_then(|x| x.as_str())
                 .is_some_and(|s| s.eq_ignore_ascii_case("HIGH_RAM")),
+            // Never required: a host the helper could not read leaves only the region unknown.
+            region: v
+                .get("proxy_host")
+                .and_then(|h| h.as_str())
+                .and_then(crate::location::region_of_host),
         })
     }
 }

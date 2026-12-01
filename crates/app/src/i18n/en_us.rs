@@ -83,6 +83,81 @@ pub(super) const MESSAGES: Messages = &[
         "Not saved: no configuration folder was found.",
     ),
     (SETTINGS_FILE_OPEN, "Open folder"),
+    (SETTINGS_CONTROL_SECTION_TITLE, "Command line"),
+    (
+        SETTINGS_CONTROL_SECTION_DESCRIPTION,
+        "Let scripts and AI agents on this computer work with Colab Playground.",
+    ),
+    (
+        SETTINGS_CONTROL_TITLE,
+        "Allow control from the command line",
+    ),
+    (
+        SETTINGS_CONTROL_DESCRIPTION,
+        "Programs you run on this computer can then read your accounts, runtimes and usage with this app's ctl command, as this window shows them. With only this on, they cannot change anything.",
+    ),
+    (SETTINGS_CONTROL_CHANGES_TITLE, "Also allow changes"),
+    (
+        SETTINGS_CONTROL_CHANGES_DESCRIPTION,
+        "Those programs can then start runtimes on the active account, extend or set their auto-stop, forward their ports and run code on them, stop runtimes on any saved account, refresh usage and switch between saved accounts. Code they run can change anything on its runtime. Runtimes use compute units until they stop. Your defaults and limits still apply, and only this window can change them.",
+    ),
+    (SETTINGS_CONTROL_PROGRAM_TITLE, "Program to run"),
+    (
+        SETTINGS_CONTROL_PROGRAM_DESCRIPTION,
+        "Scripts and AI agents run this file with ctl and a command, such as ctl status. If you move the app, this path changes.",
+    ),
+    (
+        CONTROL_OFF,
+        "Control from the command line is turned off. Turn it on in {app}: {page} → {section} → {setting}.",
+    ),
+    (
+        CONTROL_CHANGES_OFF,
+        "Changes from the command line are turned off. Turn them on in {app}: {page} → {section} → {setting}.",
+    ),
+    (
+        CTL_STARTING_TOAST,
+        "Starting {name}, as asked from the command line",
+    ),
+    (
+        CTL_STOPPING_TOAST,
+        "Stopping {name}, as asked from the command line",
+    ),
+    (
+        CTL_CANCELLING_TOAST,
+        "Cancelling the start of {name}, as asked from the command line",
+    ),
+    (
+        CTL_RUNNING_CODE_TOAST,
+        "Running code on {name}, as asked from the command line",
+    ),
+    (
+        CTL_STOPPING_CODE_TOAST,
+        "Stopping the code that runs on {name}, as asked from the command line",
+    ),
+    (
+        CTL_EXTENDING_TOAST,
+        "Extending the auto-stop of {name}, as asked from the command line",
+    ),
+    (
+        CTL_FORWARDING_TOAST,
+        "Forwarding port {port} of {name}, as asked from the command line",
+    ),
+    (
+        CTL_CLOSING_FORWARD_TOAST,
+        "Closing the forward at localhost:{port}, as asked from the command line",
+    ),
+    (
+        CTL_SETTING_AUTO_STOP_TOAST,
+        "Setting an auto-stop on {name}, as asked from the command line",
+    ),
+    (
+        CTL_REFRESHING_TOAST,
+        "Refreshing usage and runtimes, as asked from the command line",
+    ),
+    (
+        CTL_SWITCHING_TOAST,
+        "Switching to {email}, as asked from the command line",
+    ),
     (TOAST_OPEN_FOLDER_FAILED_TITLE, "Couldn't open the folder"),
     (TOAST_SAVE_FAILED_TITLE, "Couldn't save settings"),
     (TOAST_SETTINGS_RESET_TITLE, "Settings were reset"),
@@ -190,9 +265,16 @@ pub(super) const MESSAGES: Messages = &[
     (INSTALL_START, "Install"),
     (INSTALL_RUNNING, "Installing the Colab CLI…"),
     (INSTALL_CANCELLING, "Cancelling…"),
-    (INSTALL_DONE, "The Colab CLI is installed."),
     (INSTALL_FAILED, "Installation failed"),
     (INSTALL_CANCELLED, "Installation was cancelled."),
+    (
+        INSTALL_NOT_FOUND_TITLE,
+        "Installation finished, but colab wasn't found",
+    ),
+    (
+        INSTALL_NOT_FOUND_BODY,
+        "It's probably in a folder this app doesn't search; the log below may name it. Enter the full path to colab in Settings, under Colab CLI location.",
+    ),
     (SUMMARY_TITLE, "Compute units"),
     (SUMMARY_ACTIVE, "Active account: {email}"),
     (SUMMARY_BALANCE, "Balance"),
@@ -499,6 +581,14 @@ pub(super) const MESSAGES: Messages = &[
         ERR_SESSION_LIMIT,
         "This account already runs {limit} runtimes, the most allowed.",
     ),
+    (
+        ERR_EXTENSION_NOT_DUE,
+        "Not extended: the command line can extend an auto-stop only when no more time is left than one extension adds. To add time now, use Extend on the runtime.",
+    ),
+    (
+        ERR_HAS_AUTO_STOP,
+        "Not set: this runtime already has an auto-stop, which the command line moves only by extending it.",
+    ),
     (ERR_BUSY, "Another account task is running."),
     (
         ERR_PROVISION_EXHAUSTED,
@@ -515,6 +605,10 @@ pub(super) const MESSAGES: Messages = &[
     (ERR_PLUGIN_EXISTS, "This plugin is already installed."),
     (ERR_PLUGIN_NOT_FOUND, "That plugin isn't installed."),
     (ERR_PLUGIN_RUN_FAILED, "The plugin stopped with an error."),
+    (
+        ERR_CODE_FAILED,
+        "The code failed: it exited with a code other than 0, or something on the runtime ended it.",
+    ),
     (ERR_HEALTH_CHECK_FAILED, "The service didn't answer."),
     (ERR_GIT_FAILED, "The Git repository couldn't be downloaded."),
     (ERR_INSTALL_FAILED, "Installing the Colab CLI failed."),
@@ -604,6 +698,36 @@ pub(super) const MESSAGES: Messages = &[
         "Opened in the browser or another tool. It keeps billing until it is stopped; this app has no automatic stop for it.",
     ),
     (RUNTIME_HIGH_MEM, "High memory"),
+    (RUNTIME_LOCATION, "Location"),
+    (COUNTRY_AUSTRALIA, "Australia"),
+    (COUNTRY_BELGIUM, "Belgium"),
+    (COUNTRY_BRAZIL, "Brazil"),
+    (COUNTRY_CANADA, "Canada"),
+    (COUNTRY_CHILE, "Chile"),
+    (COUNTRY_FINLAND, "Finland"),
+    (COUNTRY_FRANCE, "France"),
+    (COUNTRY_GERMANY, "Germany"),
+    (COUNTRY_HONG_KONG, "Hong Kong"),
+    (COUNTRY_INDIA, "India"),
+    (COUNTRY_INDONESIA, "Indonesia"),
+    (COUNTRY_ISRAEL, "Israel"),
+    (COUNTRY_ITALY, "Italy"),
+    (COUNTRY_JAPAN, "Japan"),
+    (COUNTRY_MEXICO, "Mexico"),
+    (COUNTRY_NETHERLANDS, "Netherlands"),
+    (COUNTRY_POLAND, "Poland"),
+    (COUNTRY_QATAR, "Qatar"),
+    (COUNTRY_SAUDI_ARABIA, "Saudi Arabia"),
+    (COUNTRY_SINGAPORE, "Singapore"),
+    (COUNTRY_SOUTH_AFRICA, "South Africa"),
+    (COUNTRY_SOUTH_KOREA, "South Korea"),
+    (COUNTRY_SPAIN, "Spain"),
+    (COUNTRY_SWEDEN, "Sweden"),
+    (COUNTRY_SWITZERLAND, "Switzerland"),
+    (COUNTRY_TAIWAN, "Taiwan"),
+    (COUNTRY_THAILAND, "Thailand"),
+    (COUNTRY_UNITED_KINGDOM, "United Kingdom"),
+    (COUNTRY_UNITED_STATES, "United States"),
     (RUNTIME_STOPPING, "Stopping…"),
     (RUNTIME_FORWARDS, "Forwarded ports"),
     (RUNTIME_EXTEND_BY, "Extend by {time}"),
@@ -636,6 +760,7 @@ pub(super) const MESSAGES: Messages = &[
     (ENDED_TITLE, "Ended recently"),
     (ENDED_LINE, "{name} · {email}"),
     (ENDED_USER, "You stopped it."),
+    (ENDED_COMMAND_LINE, "Stopped from the command line."),
     (ENDED_GUARD, "Stopped by the cost guard: {why}"),
     (
         ENDED_VANISHED,
@@ -801,7 +926,9 @@ pub(super) const MESSAGES: Messages = &[
     (PLUGINS_LOADING, "Loading plugins…"),
     (PLUGIN_BUILT_IN, "Built in"),
     (PLUGIN_OFF, "Off"),
+    (PLUGIN_UNLOADABLE, "Failed to load"),
     (PLUGIN_ENABLED, "Enabled"),
+    (PLUGIN_ON_OVERVIEW, "Show on Overview"),
     (PLUGIN_OPEN, "Open"),
     (
         PLUGIN_BUILT_IN_REMOVE,
@@ -813,6 +940,7 @@ pub(super) const MESSAGES: Messages = &[
         PLUGIN_INSTALL_HINT,
         "From a folder on this computer or a Git URL. You see what it does before anything is installed.",
     ),
+    (PLUGIN_COMMUNITY, "Community plugins"),
     (PLUGIN_SOURCE, "Folder or Git URL"),
     (
         PLUGIN_SOURCE_PLACEHOLDER,
@@ -910,6 +1038,10 @@ pub(super) const MESSAGES: Messages = &[
         RUN_LOG_SKIPPED,
         "Part of the log is not shown here: the script wrote faster than the app can read. The whole log is {path} on the runtime.",
     ),
+    (
+        RUN_LOG_WITHHELD,
+        "The log is not shown here: the runtime no longer knows the secrets given to this deployment, so it can't hide them. The whole log is {path} on the runtime.",
+    ),
     (RUN_OUTPUTS, "Details"),
     (RUN_READY, "Ready. Its addresses are below."),
     (RUN_FAILED, "The deployment failed"),
@@ -941,6 +1073,7 @@ pub(super) const MESSAGES: Messages = &[
         "Cancel stops the script; the session keeps running.",
     ),
     (RUN_READY_TOAST, "{name} is ready"),
+    (RUN_REATTACHED_TOAST, "Reconnected to {session}: {name}"),
     (RUN_BANNER_RUNNING, "{name} is being deployed."),
     (RUN_BANNER_READY, "{name} is ready."),
     (RUN_BANNER_FAILED, "{name} failed."),
@@ -975,10 +1108,10 @@ pub(super) const MESSAGES: Messages = &[
         "An estimate; the runtime makes the final choice from the GPU it gets.",
     ),
     // Overview quick deploy
-    (DEPLOY_TITLE, "Deploy a model"),
+    (DEPLOY_TITLE, "Quick deploy"),
     (
         DEPLOY_SUBTITLE,
-        "Start a runtime and serve a model in one go.",
+        "Start a runtime and get it ready in one go.",
     ),
     (DEPLOY_ACTION, "Deploy"),
     // Fix round
@@ -1063,7 +1196,7 @@ pub(super) const MESSAGES: Messages = &[
     (UPDATE_AUTO, "Check for updates automatically"),
     (
         UPDATE_AUTO_HINT,
-        "Asks GitHub once a day and sends nothing but the app's version.",
+        "Asks GitHub at each start and once a day while the app runs, and sends nothing but the app's version.",
     ),
     (
         UPDATE_NOTICE_TITLE,
@@ -1262,5 +1395,58 @@ pub(super) const MESSAGES: Messages = &[
     (
         PROV_RATE_PUBLISHED,
         "A figure other users published. The app's own measurement replaces it.",
+    ),
+    (SETTINGS_SPONSOR_TITLE, "Sponsor"),
+    (
+        SETTINGS_SPONSOR_DESCRIPTION,
+        "Colab Playground is free and open source. Sponsoring it on GitHub supports its development.",
+    ),
+    (SETTINGS_SPONSOR, "Sponsor on GitHub"),
+    (
+        PLUGIN_NEEDS_DRIVE,
+        "Your Google Drive, if you connect it when you deploy",
+    ),
+    (RUN_DRIVE_TITLE, "Google Drive"),
+    (RUN_DRIVE_SWITCH, "Connect Google Drive"),
+    (
+        RUN_DRIVE_ON,
+        "You allow access in your browser before the plugin starts. Until the runtime stops, any code on it, this plugin included, can read, change and delete everything in your Drive.",
+    ),
+    (
+        RUN_DRIVE_ON_CONNECTED,
+        "Drive is connected on this session already, so the plugin gets its folder without asking you again, unless Drive was disconnected since.",
+    ),
+    (RUN_DRIVE_OFF, "The plugin runs without your Google Drive."),
+    (
+        RUN_DRIVE_OFF_CONNECTED,
+        "Drive is connected on this session already, so the plugin can reach it even with this off.",
+    ),
+    (
+        RUN_TARGET_DRIVE,
+        "Google Drive is connected on {name}. Until it stops, any code on it, this plugin included, can read, change and delete everything in your Drive.",
+    ),
+    (RUN_DRIVE_CONNECTING, "Connecting Google Drive…"),
+    (
+        RUN_DRIVE_CONSENT,
+        "Open the authorization page and allow access as {email}, then come back and click Continue. Colab waits about 2 minutes.",
+    ),
+    (
+        RUN_DRIVE_MISSED,
+        "Colab didn't get access to your Drive. Allow access as {email} on the authorization page, then click Continue.",
+    ),
+    (RUN_DRIVE_OPEN, "Open the authorization page"),
+    (RUN_DRIVE_CONTINUE, "Continue"),
+    (
+        RUN_DRIVE_CONNECTED,
+        "Connected until the runtime stops. The plugin finds your files in {folder}.",
+    ),
+    (RUNTIME_DRIVE, "Drive connected"),
+    (
+        RUNTIME_DRIVE_HINT,
+        "Your Google Drive is connected to this runtime until it stops. Any code on it can read, change and delete everything in your Drive.",
+    ),
+    (
+        ERR_DRIVE_NOT_CONNECTED,
+        "Google Drive couldn't be connected.",
     ),
 ];

@@ -14,11 +14,13 @@ use serde::{Deserialize, Serialize};
 use crate::accounts::{Account, AccountId, AccountsView};
 use crate::clock::CancelToken;
 use crate::defaults::Defaults;
+use crate::drive::DriveStep;
 use crate::error::{Error, ErrorKind, Result};
 use crate::guard::Decision;
 use crate::hf::HfModel;
 use crate::host::{Line, ProbeReport};
-use crate::plugins::{InputValue, PluginInfo, PluginPreview, ResolvedEndpoint};
+use crate::outside::CliSession;
+use crate::plugins::{InputValue, PluginInfo, PluginList, PluginPreview, ResolvedEndpoint};
 use crate::provision::{ProvisionEvent, ProvisionOutcome, ProvisionSpec};
 use crate::quant::GgufListing;
 use crate::sessions::{Accelerator, HardwareRate, StopReason, TrackedSession, WatchdogInfo};
@@ -80,10 +82,17 @@ pub struct Runtime {
     /// Raw hardware label.
     pub hardware: String,
     pub high_mem: bool,
+    /// Google Cloud region it runs in (`us-west1`), when its proxy host names one.
+    #[serde(default)]
+    pub region: Option<String>,
     /// Created and tracked by this app.
     pub managed: bool,
     /// Ledger entry (start time, policy, spend, watchdog) when managed.
     pub tracked: Option<TrackedSession>,
+    /// For a runtime this app did not start, its record in the Colab CLI when a user started it
+    /// there.
+    #[serde(default)]
+    pub cli_session: Option<CliSession>,
     /// Estimated burn rate (≈).
     pub estimated_rate_cu_per_hour: Option<f64>,
     /// Estimated spend so far (≈).
@@ -112,9 +121,52 @@ pub struct RuntimesView {
 /// What [`Backend::extend_session`] set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extension {
-    /// Time to the new auto-stop, from when it was set.
+    /// Time to the new auto-stop, from `set_at`.
     pub runtime: Duration,
     pub watchdog: WatchdogInfo,
+    /// When the app's own limit was set, on the backend's clock.
+    pub set_at: SystemTime,
+}
+
+impl Extension {
+    /// The new auto-stop as a listing reports it: the earlier of the app's own limit and the
+    /// stop the runtime enforces.
+    pub fn auto_stop_at(&self) -> SystemTime {
+        let app = self.set_at + self.runtime;
+        self.watchdog
+            .enforced_deadline()
+            .map_or(app, |runtime| runtime.min(app))
+    }
+}
+
+/// Whether [`Backend::extend_session_if_due`] extends by `by` with `time_left` before the
+/// auto-stop: when no more than one extension's worth is left. Callers that check ahead of the
+/// call use this too, so they refuse exactly what the call would.
+pub fn extension_due(time_left: Duration, by: Duration) -> bool {
+    time_left <= by
+}
+
+/// The time to the new auto-stop for [`Backend::extend_session_if_due`], or why there is none.
+pub(crate) fn extend_if_due(time_left: Duration, by: Duration) -> Result<Duration> {
+    if extension_due(time_left, by) {
+        return Ok(time_left + by);
+    }
+    Err(Error::new(ErrorKind::ExtensionNotDue).detail(format!(
+        "{} s left before the auto-stop, more than the {} s an extension adds",
+        time_left.as_secs_f64().ceil(),
+        by.as_secs()
+    )))
+}
+
+/// The time to the new auto-stop for [`Backend::set_auto_stop_if_none`], or why there is none.
+pub(crate) fn set_if_none(time_left: Duration, runtime: Duration) -> Result<Duration> {
+    if time_left.is_zero() {
+        return Ok(runtime);
+    }
+    Err(Error::new(ErrorKind::HasAutoStop).detail(format!(
+        "{} s left before the auto-stop, which only an extension moves",
+        time_left.as_secs_f64().ceil()
+    )))
 }
 
 /// Options for stopping a runtime (more pre-stop steps will be added here).
@@ -206,6 +258,10 @@ pub struct PluginRunSpec {
     /// Stop a session provisioned for this run when the run fails. (A
     /// cancelled run always stops the session it provisioned.)
     pub stop_on_failure: bool,
+    /// Connect the user's Google Drive to the runtime before the script starts. Only for a
+    /// plugin that declares `needs = ["drive"]`; the user chooses it for each run.
+    #[serde(default)]
+    pub drive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,6 +269,12 @@ pub struct PluginRunSpec {
 pub enum PluginRunEvent {
     /// Provisioning progress (fresh sessions only).
     Provision(ProvisionEvent),
+    /// Connecting the user's Google Drive to the session, before the script starts.
+    Drive {
+        account: AccountId,
+        session: String,
+        step: DriveStep,
+    },
     Launched {
         session: String,
         /// Run id (run directory name on the VM).
@@ -231,6 +293,12 @@ pub enum PluginRunEvent {
         /// The whole log, a file on the runtime.
         path: String,
     },
+    /// The log and the status text cannot be shown: the run was given secrets, and the
+    /// runtime no longer holds what hides them ([`crate::vm::ENV_SCRUB_REQUIRED`]). Sent once.
+    LogWithheld {
+        /// The whole log, a file on the runtime.
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +309,47 @@ pub struct PluginRunOutcome {
     /// Final status (`ready`).
     pub status: RunStatus,
     pub endpoints: Vec<ResolvedEndpoint>,
+}
+
+/// What code run on a runtime is written in ([`Backend::start_code`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeLanguage {
+    /// The runtime's Python: the one notebook cells and `colab exec` use.
+    #[default]
+    Python,
+    Bash,
+}
+
+/// Code that [`Backend::start_code`] started, as the calls that follow it name it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeRun {
+    pub runtime: RuntimeRef,
+    /// The session name the CLI reaches the runtime by.
+    pub session: String,
+    /// The name of its folder on the runtime.
+    pub id: String,
+    /// Its folder on the runtime ([`crate::vm::code_dir`]): the code, its whole output
+    /// ([`crate::vm::CODE_OUTPUT`]) and its exit code.
+    pub dir: String,
+}
+
+/// What [`Backend::poll_code`] read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodePoll {
+    /// Output from the offset asked for on: standard output and standard error together, in
+    /// the order they were written.
+    pub output: String,
+    /// The offset to read from next.
+    pub offset: u64,
+    /// The size of the whole output: more than `offset` while there is more to read.
+    pub size: u64,
+    /// Bytes left out before `output`, because the code wrote faster than it was read.
+    pub skipped: u64,
+    pub running: bool,
+    /// Its exit code once it has exited. `None` while it runs, and after it was ended
+    /// without one (by a signal that also ended the shell around it).
+    pub exit_code: Option<i32>,
 }
 
 pub trait Backend: Send + Sync {
@@ -325,6 +434,20 @@ pub trait Backend: Send + Sync {
         by: Duration,
         cancel: &CancelToken,
     ) -> Result<Extension>;
+    /// [`Backend::extend_session`] for a caller that can ask again and again, such as a
+    /// program: refused with [`ErrorKind::ExtensionNotDue`] while more than `by` is still left
+    /// before the auto-stop ([`extension_due`]), before anything is changed. A caller that
+    /// keeps asking keeps the runtime running, but never puts its auto-stop more than twice
+    /// `by` away: the runtime limit may be the only cost guard the user has on.
+    ///
+    /// The time left is the one `extend_session` reads inside the call, so an extension the
+    /// caller's listing does not show yet counts.
+    fn extend_session_if_due(
+        &self,
+        target: &RuntimeRef,
+        by: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Extension>;
     /// Moves the auto-stop to `runtime` from now (active account only); also
     /// sets one again after [`Backend::cancel_auto_stop`].
     ///
@@ -333,7 +456,7 @@ pub trait Backend: Send + Sync {
     /// not running (cancelled, exited, or never started) is started again
     /// the way provisioning starts it, with the new deadline and the
     /// session's tracked idle rule, and the cancel is cleared. The returned
-    /// [`WatchdogInfo`] is also recorded in the ledger.
+    /// watchdog info is also recorded in the ledger.
     ///
     /// If that start fails, the result is what provisioning reports when it
     /// cannot start the watchdog: the call still succeeds, and the returned
@@ -341,6 +464,8 @@ pub trait Backend: Send + Sync {
     /// the runtime. The app-side runtime limit is recorded in either case, so
     /// the guard still stops the runtime at the new time while the app runs;
     /// recording it never makes a runtime bill longer than not recording it.
+    /// The returned [`Extension`] says when that limit was set, so the caller
+    /// knows the new auto-stop without listing again.
     ///
     /// Errors (with nothing recorded) are those of reaching the runtime, e.g.
     /// `AccountNotActive` or `SessionGone`.
@@ -349,7 +474,20 @@ pub trait Backend: Send + Sync {
         target: &RuntimeRef,
         runtime: Duration,
         cancel: &CancelToken,
-    ) -> Result<WatchdogInfo>;
+    ) -> Result<Extension>;
+    /// [`Backend::set_auto_stop`] for a caller that can ask again and again, such as a
+    /// program: refused with [`ErrorKind::HasAutoStop`] while the session has an auto-stop
+    /// still ahead, before anything is changed. An auto-stop that is there moves only by
+    /// [`Backend::extend_session_if_due`], which keeps it within its limit.
+    ///
+    /// The time left is the one [`Backend::extend_session`] reads inside the call, so an
+    /// auto-stop the caller's listing does not show yet counts.
+    fn set_auto_stop_if_none(
+        &self,
+        target: &RuntimeRef,
+        runtime: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Extension>;
     /// Cancels the VM watchdog's deadline (active account only). The watchdog
     /// exits without releasing the runtime; the ledger records it as
     /// cancelled and not armed, and drops the app-side runtime limit.
@@ -365,7 +503,9 @@ pub trait Backend: Send + Sync {
     fn tunnels(&self) -> Vec<TunnelInfo>;
 
     // ---- plugins
-    fn plugins(&self) -> Vec<PluginInfo>;
+    /// Reads the plugins directory again and lists what it holds, the folders that failed to
+    /// load included.
+    fn plugins(&self) -> Result<PluginList>;
     /// A run request pre-filled from the manifest and [`Defaults`] (fresh
     /// session with a generated name).
     fn plugin_run_template(&self, plugin: &str) -> Result<PluginRunSpec>;
@@ -380,13 +520,52 @@ pub trait Backend: Send + Sync {
     fn set_plugin_enabled(&self, id: &str, enabled: bool) -> Result<()>;
     /// Removes a user plugin.
     fn remove_plugin(&self, id: &str) -> Result<()>;
-    /// Runs a plugin until it reports `ready` (or fails / is cancelled).
+    /// Deletes a folder of the plugins directory that failed to load.
+    fn remove_failed_plugin(&self, folder: &str) -> Result<()>;
+    /// Runs a plugin until it reports `ready` (or fails / is cancelled). Once the script is
+    /// started, the run is recorded on its session ([`TrackedSession::run`]) until it fails or
+    /// is cancelled.
     fn run_plugin(
         &self,
         spec: PluginRunSpec,
         events: Events<PluginRunEvent>,
         cancel: &CancelToken,
     ) -> Result<PluginRunOutcome>;
+    /// Follows the run recorded on `target` again, from the start of its log, as
+    /// [`Backend::run_plugin`] follows it after the start: for a run this app started before it
+    /// was closed (active account only). It ends the way that run would have, the session it
+    /// provisioned stopped where the run would have stopped it.
+    fn reattach_run(
+        &self,
+        target: &RuntimeRef,
+        events: Events<PluginRunEvent>,
+        cancel: &CancelToken,
+    ) -> Result<PluginRunOutcome>;
+    /// The user says they allowed access on the consent page that a run connecting Google
+    /// Drive to `session` showed ([`DriveStep::Consent`]); the run goes on. Refused when no
+    /// connection waits on that session.
+    fn confirm_drive_access(&self, account: &AccountId, session: &str) -> Result<()>;
+
+    // ---- code on a runtime
+    /// Starts `code` on a named runtime of the active account and returns once it runs. It runs
+    /// as a process of its own, apart from the kernel that `colab exec` runs cells in, so it
+    /// holds up nothing else the app does on the runtime, can be stopped, and ends with an exit
+    /// code. It runs as root, in Colab's folder ([`crate::vm::CODE_WORKDIR`]), and keeps running
+    /// until it ends, [`Backend::stop_code`] stops it or the runtime stops, whatever happens to
+    /// the caller.
+    fn start_code(
+        &self,
+        target: &RuntimeRef,
+        language: CodeLanguage,
+        code: &str,
+        cancel: &CancelToken,
+    ) -> Result<CodeRun>;
+    /// Whether `run` still runs, and its output from byte `offset` on: a short read, so ask again
+    /// while `offset` is short of `size`. A runtime that stopped is `SessionGone`.
+    fn poll_code(&self, run: &CodeRun, offset: u64, cancel: &CancelToken) -> Result<CodePoll>;
+    /// Ends `run` and what it started in its process group: `SIGTERM`, then `SIGKILL` for what is
+    /// left after [`crate::vm::CODE_STOP_GRACE_SECS`]. `Ok(false)`: it was not running.
+    fn stop_code(&self, run: &CodeRun, cancel: &CancelToken) -> Result<bool>;
 
     // ---- app secrets (stored in the keyring vault; never returned to the UI)
     /// Stores a secret such as `hf_token`.
@@ -490,6 +669,7 @@ pub fn run_template(info: &PluginInfo, defaults: &Defaults, taken: &[String]) ->
         inputs,
         target: RunTarget::Provision(spec),
         stop_on_failure: true,
+        drive: false,
     }
 }
 
