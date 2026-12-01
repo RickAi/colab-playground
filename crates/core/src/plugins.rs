@@ -715,6 +715,10 @@ pub struct PluginPreview {
 pub fn bundled() -> Vec<(&'static str, &'static [u8])> {
     vec![
         (
+            include_str!("../../../plugins/uncensored-media-openwebui/plugin.toml"),
+            include_bytes!("../../../plugins/uncensored-media-openwebui/worker.py"),
+        ),
+        (
             include_str!("../../../plugins/llama-cpp/plugin.toml"),
             include_bytes!("../../../plugins/llama-cpp/worker.py"),
         ),
@@ -1248,6 +1252,15 @@ script = "main.py"
         assert_eq!(uncensored.manifest.endpoints.len(), 1);
         assert_eq!(uncensored.manifest.endpoints[0].id, "webui");
         assert!(!uncensored.script.is_empty());
+
+        let media = store
+            .get("uncensored-media-openwebui")
+            .expect("uncensored-media-openwebui bundled");
+        assert_eq!(media.source, PluginSource::Bundled);
+        assert_eq!(media.manifest.endpoints.len(), 1);
+        assert_eq!(media.manifest.endpoints[0].id, "webui");
+        assert!(!media.script.is_empty());
+        assert_eq!(store.list()[0].manifest.id, "uncensored-media-openwebui");
     }
 
     #[test]

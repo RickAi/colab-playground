@@ -1,0 +1,137 @@
+api = 1
+id = "uncensored-media-openwebui"
+version = "0.1.0"
+needs = ["hf_token"]
+
+[name]
+en = "Uncensored Image & Video Chat (Open WebUI)"
+zh-CN = "对话式生图 / 生视频合集 · Open WebUI（未审查）"
+zh-TW = "對話式生圖 / 生影片合集 · Open WebUI（未審查）"
+ja = "対話型 画像・動画生成コレクション (Open WebUI)"
+ko = "대화형 이미지·비디오 생성 모음 (Open WebUI)"
+
+[description]
+en = "Conversational uncensored Image & Video Studio inside Open WebUI (no ComfyUI needed). Switch models right in chat: Z-Image-Turbo, Qwen-Image-2.1 Uncensored, Qwen-Image-Edit-2511 (upload & edit), SDXL NSFW Uncensored, Wan2.2-TI2V-5B, Wan2.1-T2V-1.3B, Wan2.2-T2V-A14B [G4 96GB], and Wan2.2-I2V-A14B [G4 96GB]."
+zh-CN = "在 Open WebUI 里像聊天一样直接生图、修图、生视频（无需 ComfyUI，全员无审查过滤器）：内置 8 款模型随切随用——文生图（Z-Image-Turbo、Qwen-Image-2.1 未审查、SDXL 未审查极速）、对话修图（Qwen-Image-Edit-2511 传图即改）、生视频（Wan2.2-TI2V-5B 文生/图生、Wan2.1-T2V-1.3B、Wan2.2-14B 文生/图生旗舰 [G4 96GB]）。"
+zh-TW = "在 Open WebUI 裡像聊天一樣直接生圖、修圖、生影片（無需 ComfyUI，全員無審查過濾器）：內建 8 款模型隨切隨用，涵蓋文生圖、對話修圖、文生/圖生影片。"
+
+[provision]
+accelerator = "G4"
+min_vram_mib = 0
+high_mem = false
+
+[[inputs]]
+id = "preload_model"
+type = "select"
+options = [
+  "none (按需首次对话加载，启动最快)",
+  "z-image-turbo (文生图 · 极速 8 步)",
+  "qwen-image-2.1-uncensored (文生图 · Qwen2.1 未审查)",
+  "qwen-image-edit-2511 (对话修图 · 传图即改)",
+  "sdxl-nsfw-uncensored (文生图 · SDXL 未审查 3 秒出图)",
+  "wan2.2-ti2v-5b (生视频 · 文生/图生 5B)",
+  "wan2.1-t2v-1.3b (生视频 · 极速 1.3B)",
+  "wan2.2-t2v-a14b (生视频 · 14B 旗舰 [G4 96GB])",
+  "wan2.2-i2v-a14b (图生视频 · 14B 旗舰 [G4 96GB])",
+]
+default = "none (按需首次对话加载，启动最快)"
+[inputs.label]
+en = "Preload model on startup"
+zh-CN = "启动时预加载模型"
+zh-TW = "啟動時預載入模型"
+[inputs.help]
+en = "All 8 models are always available in Open WebUI's model dropdown and switch automatically. Pick 'none' for the fastest startup (~1-2 min), or pre-download one model right away."
+zh-CN = "8 款生图/修图/生视频模型都会同时出现在 Open WebUI 下拉菜单里随时切换；选 none 启动最快，首次发消息时自动下载并加载所选模型。"
+zh-TW = "8 款模型都會同時出現在 Open WebUI 下拉選單裡隨時切換；選 none 啟動最快，首次發訊息時自動下載載入。"
+
+[[inputs]]
+id = "default_ar"
+type = "select"
+options = ["1:1", "9:16", "16:9", "3:4", "4:3"]
+default = "3:4"
+[inputs.label]
+en = "Default aspect ratio"
+zh-CN = "默认画面比例"
+zh-TW = "預設畫面比例"
+[inputs.help]
+en = "Can also be overridden per message in chat using --ar 9:16 / --ar 16:9 / --steps 20 / --seed 42."
+zh-CN = "聊天时也可随时用指令覆盖，例如：--ar 9:16 --steps 20 --seed 42 --frames 49。"
+zh-TW = "聊天時也可隨時用指令覆蓋，例如：--ar 9:16 --steps 20 --seed 42。"
+
+[[inputs]]
+id = "admin_email"
+type = "text"
+default = "rick@example.com"
+[inputs.label]
+en = "Open WebUI login email"
+zh-CN = "Open WebUI 登录邮箱"
+zh-TW = "Open WebUI 登入信箱"
+
+[[inputs]]
+id = "admin_password"
+type = "secret"
+[inputs.label]
+en = "Open WebUI password (optional)"
+zh-CN = "Open WebUI 登录密码（可选）"
+zh-TW = "Open WebUI 登入密碼（選填）"
+[inputs.help]
+en = "Leave empty to auto-generate a password (shown in Details with one-click copy)."
+zh-CN = "留空将自动生成随机密码（就绪后显示在详情中，支持一键复制）。"
+zh-TW = "留空將自動產生隨機密碼（就緒後顯示在詳情中，支援一鍵複製）。"
+
+[[inputs]]
+id = "webui_port"
+type = "number"
+default = 8081
+min = 1024
+max = 65535
+[inputs.label]
+en = "Open WebUI port on the VM"
+zh-CN = "VM 上的 Open WebUI 端口"
+zh-TW = "VM 上的 Open WebUI 連接埠"
+
+[[inputs]]
+id = "api_port"
+type = "number"
+default = 8000
+min = 1024
+max = 65535
+[inputs.label]
+en = "Media gateway API port on the VM"
+zh-CN = "VM 上的媒体网关 API 端口"
+zh-TW = "VM 上的媒體閘道 API 連接埠"
+
+[run]
+script = "worker.py"
+
+[[stages]]
+id = "setup"
+[stages.label]
+en = "Install diffusers & Open WebUI"
+zh-CN = "安装 diffusers 媒体引擎与 Open WebUI"
+zh-TW = "安裝 diffusers 媒體引擎與 Open WebUI"
+
+[[stages]]
+id = "gateway"
+[stages.label]
+en = "Start conversational Image/Video gateway"
+zh-CN = "启动对话式生图/生视频网关"
+zh-TW = "啟動對話式生圖/生影片閘道"
+
+[[stages]]
+id = "server"
+[stages.label]
+en = "Start Open WebUI"
+zh-CN = "启动 Open WebUI 对话界面"
+zh-TW = "啟動 Open WebUI 對話介面"
+
+[[endpoints]]
+id = "webui"
+port_input = "webui_port"
+path = "/"
+health = "/health"
+kind = "http"
+[endpoints.label]
+en = "Open WebUI Media Studio"
+zh-CN = "Open WebUI 对话式生图/生视频"
+zh-TW = "Open WebUI 對話式生圖/生影片"
