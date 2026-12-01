@@ -18,11 +18,12 @@ use ely_gpui_component::{
     motion::ProgressBar,
     primitives::{IconName, Severity},
     terminal::AnsiText,
-    theme::{ActiveTheme, ControlSize, TextSize},
+    theme::{ActiveTheme, ControlSize, Radius, TextSize},
     typography::Caption,
 };
 use gpui::{
-    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
+    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled, div,
 };
 
 use crate::{
@@ -100,27 +101,56 @@ pub(super) fn render(state: &AppState, handle: &Entity<AppState>, cx: &App) -> P
         && !status.outputs.is_empty()
     {
         let theme = cx.theme();
+        let hover = theme.colors.hover;
+        let radius = theme.radius(Radius::Sm);
+        let mono = theme.mono_family.clone();
+        let all_text = status
+            .outputs
+            .iter()
+            .map(|(key, value)| {
+                let value = format_output_value(value);
+                format!("{key}: {value}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let rows = status.outputs.iter().map(|(key, value)| {
-            let value = match value {
-                serde_json::Value::String(text) => text.clone(),
-                other => other.to_string(),
-            };
+            let value = format_output_value(value);
             div()
                 .flex()
+                .items_center()
                 .gap_3()
+                .px_2()
+                .py_0p5()
+                .mx_neg_2()
+                .rounded(radius)
+                .hover(move |style| style.bg(hover))
                 .text_size(theme.text_size(TextSize::Sm))
                 .child(
                     div()
                         .w(theme.label_width())
+                        .flex_none()
                         .text_color(theme.colors.fg_muted)
                         .child(key.clone()),
                 )
-                .child(div().flex_1().min_w_0().child(value))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono.clone())
+                        .child(value.clone()),
+                )
+                .child(CopyButton::new(
+                    SharedString::from(format!("output-copy-{key}")),
+                    value,
+                ))
         });
         page = page.child(
             Card::new()
-                .header(CardHeader::new(tr(cx, keys::RUN_OUTPUTS)))
-                .child(div().flex().flex_col().gap_1().children(rows))
+                .header(
+                    CardHeader::new(tr(cx, keys::RUN_OUTPUTS))
+                        .action(CopyButton::new("run-outputs-copy-all", all_text)),
+                )
+                .child(div().flex().flex_col().gap_0p5().children(rows))
                 .w_full(),
         );
     }
@@ -481,14 +511,50 @@ fn endpoint_card(
         .into_any_element()
 }
 
+fn format_output_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn log(run: &PluginRun, cx: &App) -> AnyElement {
     let theme = cx.theme();
     if run.log.is_empty() {
         return div().into_any_element();
     }
+    let plain_log = run
+        .log
+        .lines()
+        .map(strip_ansi)
+        .collect::<Vec<_>>()
+        .join("\n");
     let lines = run.log.lines().map(|line| AnsiText::new(line.to_owned()));
     Card::new()
-        .header(CardHeader::new(tr(cx, keys::RUN_LOG)))
+        .header(
+            CardHeader::new(tr(cx, keys::RUN_LOG))
+                .action(CopyButton::new("run-log-copy", plain_log)),
+        )
         .child(
             Well::new().h(metrics::RUN_LOG_HEIGHT).child(
                 ScrollArea::new("run-log").vertical().size_full().child(

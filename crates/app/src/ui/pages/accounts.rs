@@ -4,7 +4,7 @@
 
 use colab_playground_core::backend::AccountUsageView;
 use ely_gpui_component::{
-    buttons::{Button, ButtonVariant, IconButton},
+    buttons::{Button, ButtonVariant, CopyButton, IconButton},
     data_display::{Badge, Tone},
     feedback::{Alert, EmptyState, InlineMessage},
     layout::{Card, CardHeader, Page},
@@ -331,6 +331,12 @@ fn account_card(
                 .items_center()
                 .gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(email.clone()))
+                .children(row.account.email.as_ref().map(|addr| {
+                    CopyButton::new(
+                        SharedString::from(format!("account-copy-{}", row.account.id)),
+                        addr.clone(),
+                    )
+                }))
                 .children(
                     row.active
                         .then(|| Badge::new(tr(cx, keys::ACCOUNTS_ACTIVE)).tone(Tone::Success)),

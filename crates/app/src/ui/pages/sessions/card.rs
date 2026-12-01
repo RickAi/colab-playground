@@ -127,6 +127,10 @@ pub(super) fn render(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(label.clone()),
         )
+        .child(CopyButton::new(
+            SharedString::from(format!("runtime-copy-{key}")),
+            label.clone(),
+        ))
         .child(badges);
     let stats = div()
         .flex()

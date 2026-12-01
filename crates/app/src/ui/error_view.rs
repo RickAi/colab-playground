@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use colab_playground_core::Error;
 use ely_gpui_component::{
-    buttons::Button, feedback::Alert, primitives::Severity, theme::ControlSize,
+    buttons::{Button, CopyButton},
+    feedback::Alert,
+    primitives::Severity,
+    theme::ControlSize,
 };
 use gpui::{AnyElement, App, Context, Entity, IntoElement, SharedString, Window};
 
@@ -74,12 +77,15 @@ pub fn alert(
     let mut alert = Alert::new(
         SharedString::from(format!("error-{id}")),
         Severity::Danger,
-        heading,
+        heading.clone(),
     );
+    let mut copy_parts: Vec<&str> = vec![heading.as_ref()];
     if !body.is_empty() {
         let joined: Vec<&str> = body.iter().map(SharedString::as_ref).collect();
+        copy_parts.extend(joined.iter().copied());
         alert = alert.body(joined.join("\n"));
     }
+    let copy_text = copy_parts.join("\n");
     if let Some(action) = explained.action {
         let handle = handle.clone();
         let button = Button::new(
@@ -90,5 +96,9 @@ pub fn alert(
         .on_click(move |_, window, cx| perform(action, &handle, retry.as_ref(), window, cx));
         alert = alert.action(tagged(format!("error-action {id}"), button));
     }
+    alert = alert.action(CopyButton::new(
+        SharedString::from(format!("error-copy-{id}")),
+        copy_text,
+    ));
     tagged(format!("error-{id}"), alert).into_any_element()
 }
