@@ -31,7 +31,10 @@ RUN_DIR = Path(E("PLUGIN_RUN_DIR", "/root/.colab-playground/runs/manual"))
 STATUS_FILE = Path(E("PLUGIN_STATUS_FILE", str(RUN_DIR / "status.json")))
 HEARTBEAT = E("PLUGIN_HEARTBEAT", "")
 
-PRESET = (E("PLUGIN_INPUT_PRESET", "Inkling-2-Mini-Vision [L4]") or "Inkling-2-Mini-Vision [L4]").strip()
+PRESET = (
+    E("PLUGIN_INPUT_PRESET", "Qwen3.8-Flash-Next-Vision [G4 96GB]")
+    or "Qwen3.8-Flash-Next-Vision [G4 96GB]"
+).strip()
 CUSTOM_REPO = (E("PLUGIN_INPUT_CUSTOM_REPO", "") or "").strip()
 QUANT_PREF = (E("PLUGIN_INPUT_QUANT", "auto") or "auto").strip()
 CTX_SIZE = int(float(E("PLUGIN_INPUT_CTX_SIZE", "16384") or 16384))
@@ -42,25 +45,30 @@ LLAMA_PORT = int(float(E("PLUGIN_INPUT_API_PORT", "8000") or 8000))
 HF_TOKEN = (E("PLUGIN_HF_TOKEN", "") or "").strip()
 
 PRESET_REPOS: dict[str, str] = {
-    "Inkling-2-Mini-Vision [L4]": "unsloth/Inkling-2-Mini-GGUF",
-    "Inkling-2-Mini-Uncensored [L4]": "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
-    "Ternary-Bonsai-2.5-27B [T4/L4]": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
-    "Qwen3.8-27B-NariQ [T4/L4]": "nari-labs/Qwen3.8-27B-NariQ-GGUF",
-    "Qwen3.8-27B-Abliterated [L4]": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
-    "Hy-MT3-30B-A3B-Translate [L4]": "tencent/Hy-MT3-30B-A3B-GGUF",
-    "MiMo-V2.6-Distill-9B [T4/L4]": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
-    "Qwen3.8-27B [L4]": "unsloth/Qwen3.8-27B-GGUF",
-    "Gemma-4-26B-A4B-Vision [L4]": "unsloth/gemma-4-26B-A4B-it-GGUF",
-    "GLM-4.7-Flash [L4]": "unsloth/GLM-4.7-Flash-GGUF",
-    "Gemma-4-31B-Vision [A100/G4]": "unsloth/gemma-4-31B-it-GGUF",
-    "Qwen3-Coder-Next [A100/G4]": "unsloth/Qwen3-Coder-Next-GGUF",
-    "DeepSeek-V4.1-Flash [G4 96GB]": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+    "Qwen3.8-Flash-Next-Vision [G4 96GB]": "unsloth/Qwen3.8-Flash-Next-GGUF",
+    "Ornith-1.5-122B-Vision [A100/H100/G4]": "unsloth/Ornith-1.5-122B-GGUF",
+    "MiniMax-M2.7 [G4 96GB]": "unsloth/MiniMax-M2.7-GGUF",
+    "GPT-OSS-120B [A100/H100/G4]": "unsloth/gpt-oss-120b-GGUF",
+    "Llama-4-Scout-109B-Vision [A100/H100/G4]": "unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF",
+    "DeepSeek-V4.1-Flash-Vision [G4 96GB]": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
     "GLM-5.3 [G4 96GB]": "unsloth/GLM-5.3-GGUF",
     "Qwen3.5-122B-A10B [G4 96GB]": "unsloth/Qwen3.5-122B-A10B-GGUF",
     "Qwen3-235B-A22B [G4 96GB]": "unsloth/Qwen3-235B-A22B-Instruct-2507-GGUF",
     "MiniMax-M2.5 [G4 96GB]": "unsloth/MiniMax-M2.5-GGUF",
     "Kimi-K2-Instruct [G4 96GB]": "unsloth/Kimi-K2-Instruct-GGUF",
     "Qwen3-Coder-480B [G4 96GB]": "unsloth/Qwen3-Coder-480B-A35B-Instruct-GGUF",
+    "Inkling-2-Mini-Vision [L4]": "unsloth/Inkling-2-Mini-GGUF",
+    "Inkling-2-Mini-Uncensored-Vision [L4]": "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+    "Ternary-Bonsai-2.5-27B-Vision [T4/L4]": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+    "Qwen3.8-27B-NariQ-Vision [T4/L4]": "nari-labs/Qwen3.8-27B-NariQ-GGUF",
+    "Qwen3.8-27B-Abliterated-Vision [L4]": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+    "Hy-MT3-30B-A3B-Translate [L4]": "tencent/Hy-MT3-30B-A3B-GGUF",
+    "MiMo-V2.6-Distill-9B-Vision [T4/L4]": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+    "Qwen3.8-27B [L4]": "unsloth/Qwen3.8-27B-GGUF",
+    "Gemma-4-26B-A4B-Vision [L4]": "unsloth/gemma-4-26B-A4B-it-GGUF",
+    "GLM-4.7-Flash [L4]": "unsloth/GLM-4.7-Flash-GGUF",
+    "Gemma-4-31B-Vision [A100/G4]": "unsloth/gemma-4-31B-it-GGUF",
+    "Qwen3-Coder-Next [A100/G4]": "unsloth/Qwen3-Coder-Next-GGUF",
 }
 
 MODELS_ROOT = Path("/content/trending-models")
@@ -353,7 +361,12 @@ def _is_aux_gguf(path: str) -> bool:
     base = low.rsplit("/", 1)[-1]
     if "experimental/" in low or low.startswith("dspark/"):
         return True
-    if base.startswith("dspark-") or "-lora" in base or base.endswith("-mtp.gguf"):
+    if (
+        base.startswith("dspark-")
+        or base.startswith("mtp-")
+        or "-lora" in base
+        or base.endswith("-mtp.gguf")
+    ):
         return True
     return False
 

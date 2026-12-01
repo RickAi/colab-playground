@@ -24,27 +24,32 @@ high_mem = false
 id = "preset"
 type = "select"
 options = [
-  "Inkling-2-Mini-Vision [L4]",
-  "Inkling-2-Mini-Uncensored [L4]",
-  "Ternary-Bonsai-2.5-27B [T4/L4]",
-  "Qwen3.8-27B-NariQ [T4/L4]",
-  "Qwen3.8-27B-Abliterated [L4]",
-  "Hy-MT3-30B-A3B-Translate [L4]",
-  "MiMo-V2.6-Distill-9B [T4/L4]",
-  "Qwen3.8-27B [L4]",
-  "Gemma-4-26B-A4B-Vision [L4]",
-  "GLM-4.7-Flash [L4]",
-  "Gemma-4-31B-Vision [A100/G4]",
-  "Qwen3-Coder-Next [A100/G4]",
-  "DeepSeek-V4.1-Flash [G4 96GB]",
+  "Qwen3.8-Flash-Next-Vision [G4 96GB]",
+  "Ornith-1.5-122B-Vision [A100/H100/G4]",
+  "MiniMax-M2.7 [G4 96GB]",
+  "GPT-OSS-120B [A100/H100/G4]",
+  "Llama-4-Scout-109B-Vision [A100/H100/G4]",
+  "DeepSeek-V4.1-Flash-Vision [G4 96GB]",
   "GLM-5.3 [G4 96GB]",
   "Qwen3.5-122B-A10B [G4 96GB]",
   "Qwen3-235B-A22B [G4 96GB]",
   "MiniMax-M2.5 [G4 96GB]",
   "Kimi-K2-Instruct [G4 96GB]",
   "Qwen3-Coder-480B [G4 96GB]",
+  "Inkling-2-Mini-Vision [L4]",
+  "Inkling-2-Mini-Uncensored-Vision [L4]",
+  "Ternary-Bonsai-2.5-27B-Vision [T4/L4]",
+  "Qwen3.8-27B-NariQ-Vision [T4/L4]",
+  "Qwen3.8-27B-Abliterated-Vision [L4]",
+  "Hy-MT3-30B-A3B-Translate [L4]",
+  "MiMo-V2.6-Distill-9B-Vision [T4/L4]",
+  "Qwen3.8-27B [L4]",
+  "Gemma-4-26B-A4B-Vision [L4]",
+  "GLM-4.7-Flash [L4]",
+  "Gemma-4-31B-Vision [A100/G4]",
+  "Qwen3-Coder-Next [A100/G4]",
 ]
-default = "Inkling-2-Mini-Vision [L4]"
+default = "Qwen3.8-Flash-Next-Vision [G4 96GB]"
 [inputs.label]
 en = "Model preset"
 zh-CN = "选择热门模型"
