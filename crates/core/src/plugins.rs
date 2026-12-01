@@ -734,6 +734,10 @@ pub fn bundled() -> Vec<(&'static str, &'static [u8])> {
             include_str!("../../../plugins/qwen3-tts-studio/plugin.toml"),
             include_bytes!("../../../plugins/qwen3-tts-studio/worker.py"),
         ),
+        (
+            include_str!("../../../plugins/uncensored-vision-openwebui/plugin.toml"),
+            include_bytes!("../../../plugins/uncensored-vision-openwebui/worker.py"),
+        ),
     ]
 }
 
@@ -1236,6 +1240,14 @@ script = "main.py"
         assert_eq!(tts.source, PluginSource::Bundled);
         assert_eq!(tts.manifest.endpoints.len(), 1);
         assert!(!tts.script.is_empty());
+
+        let uncensored = store
+            .get("uncensored-vision-openwebui")
+            .expect("uncensored-vision-openwebui bundled");
+        assert_eq!(uncensored.source, PluginSource::Bundled);
+        assert_eq!(uncensored.manifest.endpoints.len(), 1);
+        assert_eq!(uncensored.manifest.endpoints[0].id, "webui");
+        assert!(!uncensored.script.is_empty());
     }
 
     #[test]

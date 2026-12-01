@@ -414,7 +414,8 @@ def plan_gguf(repo_id: str, vram_mib: float) -> dict[str, Any]:
         label = _quant_label(rf)
         if not label:
             continue
-        entry = by_label.setdefault(label, {"quant": label, "files": [], "size": 0})
+        group_key = _strip_shard_suffix(rf[:-5])
+        entry = by_label.setdefault(group_key, {"quant": label, "files": [], "size": 0})
         entry["files"].append(rf)
         entry["size"] += sz
 

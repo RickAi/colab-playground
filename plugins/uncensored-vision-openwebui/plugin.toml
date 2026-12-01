@@ -1,0 +1,165 @@
+api = 1
+id = "uncensored-vision-openwebui"
+version = "0.1.0"
+needs = ["hf_token"]
+
+[name]
+en = "Uncensored Vision Chat (Open WebUI)"
+zh-CN = "未审查多模态对话 · Open WebUI"
+zh-TW = "未審查多模態對話 · Open WebUI"
+ja = "無検閲マルチモーダル対話 (Open WebUI)"
+ko = "무검열 멀티모달 대화 (Open WebUI)"
+
+[description]
+en = "Standalone Open WebUI + llama.cpp plugin for uncensored / abliterated Vision-Language models (upload & chat with images directly, no ComfyUI needed). Includes G4 96GB flagships (Qwen3.8-Flash-Next Uncensored / Abliterated) and L4/A100/G4 community favorites (Qwen3.6-35B-A3B Aggressive, Qwen3.8-27B Aggressive/Heretic/Abliterated, Inkling-2-Mini Uncensored)."
+zh-CN = "独立未审查多模态看图对话插件（Open WebUI + llama.cpp，无需 ComfyUI，聊天框直接传图）：内置 G4 96GB 顶级大杯（Qwen3.8-Flash-Next Uncensored / Abliterated）与 L4/A100/G4 高赞激进未审查模型（Qwen3.6-35B-A3B、Qwen3.8-27B Aggressive/Heretic/Abliterated、Inkling-2-Mini Uncensored），自动挂载 mmproj 视觉编码器。"
+zh-TW = "獨立未審查多模態看圖對話外掛（Open WebUI + llama.cpp，無需 ComfyUI，聊天框直接傳圖）：內建 G4 96GB 頂級大杯與 L4/A100/G4 高讚未審查多模態模型，自動掛載 mmproj 視覺編碼器。"
+
+[provision]
+accelerator = "L4"
+min_vram_mib = 0
+high_mem = false
+
+[[inputs]]
+id = "preset"
+type = "select"
+options = [
+  "Qwen3.8-Flash-Next-Uncensored [G4 96GB]",
+  "Qwen3.8-Flash-Next-Abliterated [G4 96GB]",
+  "Qwen3.6-35B-A3B-Uncensored [L4/A100/G4]",
+  "Qwen3.8-27B-Uncensored-Aggressive [L4/A100/G4]",
+  "Qwen3.8-27B-Heretic-Uncensored [L4/A100/G4]",
+  "Qwen3.8-27B-Abliterated [L4/A100/G4]",
+  "Inkling-2-Mini-Uncensored [L4]",
+]
+default = "Qwen3.6-35B-A3B-Uncensored [L4/A100/G4]"
+[inputs.label]
+en = "Uncensored vision model"
+zh-CN = "选择未审查多模态模型"
+zh-TW = "選擇未審查多模態模型"
+[inputs.help]
+en = "All presets include a vision projector (mmproj) so you can upload or paste images directly in Open WebUI. Use NVIDIA G4 (96 GB) for Flash-Next flagships."
+zh-CN = "所有预设均自带视觉编码器（mmproj），进入 Open WebUI 后可直接传图对话；选 [G4 96GB] 大杯模型时请在下方切换为 NVIDIA G4。"
+zh-TW = "所有預設均自帶視覺編碼器（mmproj），進入 Open WebUI 後可直接傳圖對話；選 [G4 96GB] 大杯模型時請在下方切換為 NVIDIA G4。"
+
+[[inputs]]
+id = "custom_repo"
+type = "text"
+[inputs.label]
+en = "Custom GGUF repo override (optional)"
+zh-CN = "自定义未审查 GGUF 仓库（可选）"
+zh-TW = "自訂未審查 GGUF 儲存庫（選填）"
+[inputs.help]
+en = "Leave empty to use the selected preset above, or enter any Hugging Face owner/repo containing GGUF + mmproj files."
+zh-CN = "留空则使用上方选中的预设；也可填任意含 GGUF + mmproj 的 Hugging Face 仓库。"
+zh-TW = "留空則使用上方選中的預設；也可填任意含 GGUF + mmproj 的 Hugging Face 儲存庫。"
+
+[[inputs]]
+id = "quant"
+type = "select"
+options = ["auto", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "UD-Q4_K_XL", "IQ4_XS", "Q3_K_M", "IQ3_S", "UD-IQ2_XXS"]
+default = "auto"
+[inputs.label]
+en = "Quantisation"
+zh-CN = "量化版本"
+zh-TW = "量化版本"
+[inputs.help]
+en = "auto picks the highest-quality quantisation that fits your GPU VRAM together with the vision encoder."
+zh-CN = "auto 会结合视觉编码器显存占用，自动挑选当前 GPU 放得下的最高质量量化版本。"
+zh-TW = "auto 會結合視覺編碼器顯存佔用，自動挑選目前 GPU 放得下的最高品質量化版本。"
+
+[[inputs]]
+id = "ctx_size"
+type = "number"
+default = 16384
+min = 4096
+max = 131072
+[inputs.label]
+en = "Context length"
+zh-CN = "上下文长度"
+zh-TW = "上下文長度"
+
+[[inputs]]
+id = "admin_email"
+type = "text"
+default = "rick@example.com"
+[inputs.label]
+en = "Open WebUI login email"
+zh-CN = "Open WebUI 登录邮箱"
+zh-TW = "Open WebUI 登入信箱"
+
+[[inputs]]
+id = "admin_password"
+type = "secret"
+[inputs.label]
+en = "Open WebUI password (optional)"
+zh-CN = "Open WebUI 登录密码（可选）"
+zh-TW = "Open WebUI 登入密碼（選填）"
+[inputs.help]
+en = "Leave empty to auto-generate a password (shown in run outputs)."
+zh-CN = "留空将自动生成随机密码（就绪后显示在详情中，支持一键复制）。"
+zh-TW = "留空將自動產生隨機密碼（就緒後顯示在詳情中，支援一鍵複製）。"
+
+[[inputs]]
+id = "webui_port"
+type = "number"
+default = 8081
+min = 1024
+max = 65535
+[inputs.label]
+en = "Open WebUI port on the VM"
+zh-CN = "VM 上的 Open WebUI 端口"
+zh-TW = "VM 上的 Open WebUI 連接埠"
+
+[[inputs]]
+id = "api_port"
+type = "number"
+default = 8000
+min = 1024
+max = 65535
+[inputs.label]
+en = "llama.cpp API port on the VM"
+zh-CN = "VM 上的 llama.cpp API 端口"
+zh-TW = "VM 上的 llama.cpp API 連接埠"
+
+[run]
+script = "worker.py"
+
+[[stages]]
+id = "setup"
+[stages.label]
+en = "Install llama.cpp & Open WebUI"
+zh-CN = "安装 llama.cpp 与 Open WebUI"
+zh-TW = "安裝 llama.cpp 與 Open WebUI"
+
+[[stages]]
+id = "plan"
+[stages.label]
+en = "Select best quantisation & vision encoder"
+zh-CN = "匹配最佳量化与视觉编码器"
+zh-TW = "配對最佳量化與視覺編碼器"
+
+[[stages]]
+id = "download"
+[stages.label]
+en = "Download GGUF & mmproj weights"
+zh-CN = "下载模型与视觉权重"
+zh-TW = "下載模型與視覺權重"
+
+[[stages]]
+id = "server"
+[stages.label]
+en = "Start llama-server (Vision) & Open WebUI"
+zh-CN = "启动多模态 llama-server 与 Open WebUI"
+zh-TW = "啟動多模態 llama-server 與 Open WebUI"
+
+[[endpoints]]
+id = "webui"
+port_input = "webui_port"
+path = "/"
+health = "/health"
+kind = "http"
+[endpoints.label]
+en = "Open WebUI Vision Chat"
+zh-CN = "Open WebUI 多模态对话"
+zh-TW = "Open WebUI 多模態對話"
