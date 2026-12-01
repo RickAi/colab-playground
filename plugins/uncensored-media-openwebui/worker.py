@@ -879,12 +879,22 @@ async def preload_models(request: Request):
     body = await request.json()
     mids = body.get("models") or []
     loaded = []
+    errors = {}
     with _lock:
         for mid in mids:
             if mid in MODELS and MODELS[mid]["kind"] != "t2i2v":
-                load_pipeline(mid)
-                loaded.append(mid)
-    return {"loaded": loaded, "gpu_resident": list(_gpu_pool.keys()), "ram_cached": list(_ram_pool.keys())}
+                try:
+                    load_pipeline(mid)
+                    loaded.append(mid)
+                except Exception as exc:
+                    print(f"[media-gateway] Preload {mid} failed: {exc}", flush=True)
+                    errors[mid] = str(exc)
+    return {
+        "loaded": loaded,
+        "errors": errors,
+        "gpu_resident": list(_gpu_pool.keys()),
+        "ram_cached": list(_ram_pool.keys()),
+    }
 
 
 @app.get("/v1/models")
@@ -1031,27 +1041,42 @@ def wait_http(url: str, timeout_s: float, proc: subprocess.Popen, label: str) ->
     raise RuntimeError(f"{label} did not become ready within {int(timeout_s)}s")
 
 
-def start_openwebui(api_key: str) -> subprocess.Popen:
+def start_openwebui(api_key: str, email: str, password: str) -> subprocess.Popen:
     data_dir = OW_ROOT / "data-media"
     data_dir.mkdir(parents=True, exist_ok=True)
+    # Remove stale DB if password was freshly auto-generated so WEBUI_ADMIN_* always takes effect.
+    db_file = data_dir / "webui.db"
+    if db_file.is_file():
+        try:
+            db_file.unlink()
+        except OSError:
+            pass
     env = os.environ.copy()
     env.update(
         {
             "DATA_DIR": str(data_dir),
+            "WEBUI_SECRET_KEY": secrets.token_urlsafe(32),
+            "WEBUI_ADMIN_EMAIL": email,
+            "WEBUI_ADMIN_PASSWORD": password,
+            "WEBUI_ADMIN_NAME": "Admin",
+            "ENABLE_SIGNUP": "false",
+            "ENABLE_PERSISTENT_CONFIG": "false",
             "ENABLE_OLLAMA_API": "false",
             "ENABLE_OPENAI_API": "true",
+            "OPENAI_API_BASE_URL": f"http://{API_HOST}:{API_PORT}/v1",
+            "OPENAI_API_KEY": api_key,
             "OPENAI_API_BASE_URLS": f"http://{API_HOST}:{API_PORT}/v1",
             "OPENAI_API_KEYS": api_key,
             "ENABLE_IMAGE_GENERATION": "true",
             "IMAGE_GENERATION_ENGINE": "openai",
             "IMAGES_OPENAI_API_BASE_URL": f"http://{API_HOST}:{API_PORT}/v1",
             "IMAGES_OPENAI_API_KEY": api_key,
-            "ENABLE_SIGNUP": "true",
-            "WEBUI_AUTH": "true",
-            "DEFAULT_USER_ROLE": "user",
             "ENABLE_TITLE_GENERATION": "false",
             "ENABLE_TAGS_GENERATION": "false",
             "ENABLE_FOLLOW_UP_GENERATION": "false",
+            "SCARF_NO_ANALYTICS": "true",
+            "DO_NOT_TRACK": "true",
+            "ANONYMIZED_TELEMETRY": "false",
             "PORT": str(OW_PORT),
             "HOST": OW_HOST,
         }
@@ -1068,6 +1093,7 @@ def start_openwebui(api_key: str) -> subprocess.Popen:
             str(OW_PORT),
         ],
         env=env,
+        cwd=str(OW_ROOT),
         stdout=log_fh,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -1153,9 +1179,8 @@ def main() -> None:
     api_key = "sk-media-studio-local"
     try:
         write_status("starting", "server", "Starting Open WebUI...", 0.3)
-        ow_proc = start_openwebui(api_key)
+        ow_proc = start_openwebui(api_key, ADMIN_EMAIL, password)
         wait_http(f"http://{OW_HOST}:{OW_PORT}/health", 180.0, ow_proc, "open-webui")
-        ensure_admin_account(ADMIN_EMAIL, password)
     except Exception as exc:
         fail("server", f"Open WebUI failed: {exc}")
 
