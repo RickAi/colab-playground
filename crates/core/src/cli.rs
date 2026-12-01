@@ -303,6 +303,21 @@ impl Cli {
         let mut req = ScriptRequest::new(RUN_COLAB).args(build_argv(state, cmd)?);
         req.env = self.base_env.clone();
         req.env.push(("CPG_COLAB".into(), self.colab.clone()));
+        // Bound google-colab-cli's internal HTTP timeouts and disable its hidden
+        // assign retry loop so colab-playground's own retry loop + UI progress
+        // stay responsive instead of hanging silently for 10-15 minutes.
+        match cmd {
+            CliCommand::New { .. } => {
+                req.env.push(("COLAB_CLI_ASSIGN_RETRIES".into(), "0".into()));
+                req.env
+                    .push(("COLAB_CLI_REQUEST_TIMEOUT".into(), "55".into()));
+            }
+            CliCommand::Sessions | CliCommand::Usage | CliCommand::Stop { .. } => {
+                req.env
+                    .push(("COLAB_CLI_REQUEST_TIMEOUT".into(), "20".into()));
+            }
+            _ => {}
+        }
         Ok(req)
     }
 
@@ -361,7 +376,7 @@ impl Cli {
     }
 
     pub fn sessions(&self, state: &HostPath, cancel: &CancelToken) -> Result<Vec<ServerSession>> {
-        let out = self.run_simple(Some(state), &CliCommand::Sessions, 120, cancel)?;
+        let out = self.run_simple(Some(state), &CliCommand::Sessions, 35, cancel)?;
         if !out.success() {
             return Err(classify_failure(&out));
         }
@@ -369,7 +384,7 @@ impl Cli {
     }
 
     pub fn usage(&self, state: &HostPath, cancel: &CancelToken) -> Result<Usage> {
-        let out = self.run_simple(Some(state), &CliCommand::Usage, 120, cancel)?;
+        let out = self.run_simple(Some(state), &CliCommand::Usage, 35, cancel)?;
         if !out.success() {
             return Err(classify_failure(&out));
         }
@@ -391,7 +406,7 @@ impl Cli {
             accelerator,
             high_mem,
         };
-        let out = self.run_simple(Some(state), &cmd, 900, cancel)?;
+        let out = self.run_simple(Some(state), &cmd, 90, cancel)?;
         if out.success() && out.stdout.contains("Session READY") {
             Ok(())
         } else {
