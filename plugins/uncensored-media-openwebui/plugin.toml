@@ -1,19 +1,19 @@
 api = 1
 id = "uncensored-media-openwebui"
-version = "0.1.0"
+version = "0.2.0"
 needs = ["hf_token"]
 
 [name]
-en = "Uncensored Image & Video Chat (Open WebUI)"
-zh-CN = "对话式生图 / 生视频合集 · Open WebUI（未审查）"
-zh-TW = "對話式生圖 / 生影片合集 · Open WebUI（未審查）"
-ja = "対話型 画像・動画生成コレクション (Open WebUI)"
-ko = "대화형 이미지·비디오 생성 모음 (Open WebUI)"
+en = "Uncensored Image & Video Studio (Open WebUI)"
+zh-CN = "对话式生图 / LoRA / 生视频合集 · Open WebUI（未审查）"
+zh-TW = "對話式生圖 / LoRA / 生影片合集 · Open WebUI（未審查）"
+ja = "対話型 画像・LoRA・動画スタジオ (Open WebUI)"
+ko = "대화형 이미지·LoRA·비디오 스튜디오 (Open WebUI)"
 
 [description]
-en = "Conversational uncensored Image & Video Studio inside Open WebUI (no ComfyUI needed). Switch models right in chat: Z-Image-Turbo, Qwen-Image-2.1 Uncensored, Qwen-Image-Edit-2511 (upload & edit), SDXL NSFW Uncensored, Wan2.2-TI2V-5B, Wan2.1-T2V-1.3B, Wan2.2-T2V-A14B [G4 96GB], and Wan2.2-I2V-A14B [G4 96GB]."
-zh-CN = "在 Open WebUI 里像聊天一样直接生图、修图、生视频（无需 ComfyUI，全员无审查过滤器）：内置 8 款模型随切随用——文生图（Z-Image-Turbo、Qwen-Image-2.1 未审查、SDXL 未审查极速）、对话修图（Qwen-Image-Edit-2511 传图即改）、生视频（Wan2.2-TI2V-5B 文生/图生、Wan2.1-T2V-1.3B、Wan2.2-14B 文生/图生旗舰 [G4 96GB]）。"
-zh-TW = "在 Open WebUI 裡像聊天一樣直接生圖、修圖、生影片（無需 ComfyUI，全員無審查過濾器）：內建 8 款模型隨切隨用，涵蓋文生圖、對話修圖、文生/圖生影片。"
+en = "All-in-one conversational Image + LoRA + Video Studio inside Open WebUI (no ComfyUI). Supports G4 96GB multi-model GPU resident pool (zero-wait switching), custom Hugging Face LoRA hot-swapping (--lora / --lora-scale), --last frame chaining, and one-shot studio-t2i-to-video pipeline."
+zh-CN = "G4 96GB 多模型常驻显存池 + 动态 LoRA + 一键生图转视频合集（纯 Open WebUI 对话，无需 ComfyUI）：支持同时常驻生图与生视频模型零等待切换、启动预下载/聊天热切换 LoRA（--lora）、--last 自动接上一张图生视频，以及一条龙 studio-t2i-to-video 模型。"
+zh-TW = "G4 96GB 多模型常駐顯存池 + 動態 LoRA + 一鍵生圖轉影片合集（純 Open WebUI 對話，無需 ComfyUI），支援零等待切換、聊天熱切換 LoRA 與 --last 首幀串聯。"
 
 [provision]
 accelerator = "G4"
@@ -21,42 +21,50 @@ min_vram_mib = 0
 high_mem = false
 
 [[inputs]]
-id = "preload_model"
+id = "preload_bundle"
 type = "select"
 options = [
   "none (按需首次对话加载，启动最快)",
-  "z-image-turbo (文生图 · 极速 8 步)",
-  "qwen-image-2.1-uncensored (文生图 · Qwen2.1 未审查)",
-  "qwen-image-edit-2511 (对话修图 · 传图即改)",
-  "sdxl-nsfw-uncensored (文生图 · SDXL 未审查 3 秒出图)",
-  "wan2.2-ti2v-5b (生视频 · 文生/图生 5B)",
-  "wan2.1-t2v-1.3b (生视频 · 极速 1.3B)",
-  "wan2.2-t2v-a14b (生视频 · 14B 旗舰 [G4 96GB])",
-  "wan2.2-i2v-a14b (图生视频 · 14B 旗舰 [G4 96GB])",
+  "g4-gold (G4 黄金常驻：Qwen-Image-2.1 未审查 + Wan2.2-TI2V-5B)",
+  "g4-fast (G4 极速常驻：Z-Image-Turbo + Wan2.2-TI2V-5B)",
+  "g4-triple (G4 三模型常驻：Qwen-Image-2.1 + SDXL 未审查 + Wan2.2-TI2V-5B)",
+  "g4-14b (G4 旗舰：Qwen-Image-2.1 + Wan2.2-I2V-A14B)",
 ]
 default = "none (按需首次对话加载，启动最快)"
 [inputs.label]
-en = "Preload model on startup"
-zh-CN = "启动时预加载模型"
-zh-TW = "啟動時預載入模型"
+en = "Startup multi-model preload bundle"
+zh-CN = "启动预加载组合（G4 多模型常驻）"
+zh-TW = "啟動預載入組合（G4 多模型常駐）"
 [inputs.help]
-en = "All 8 models are always available in Open WebUI's model dropdown and switch automatically. Pick 'none' for the fastest startup (~1-2 min), or pre-download one model right away."
-zh-CN = "8 款生图/修图/生视频模型都会同时出现在 Open WebUI 下拉菜单里随时切换；选 none 启动最快，首次发消息时自动下载并加载所选模型。"
-zh-TW = "8 款模型都會同時出現在 Open WebUI 下拉選單裡隨時切換；選 none 啟動最快，首次發訊息時自動下載載入。"
+en = "On G4 (96 GB), multiple models stay resident in GPU VRAM simultaneously (LRU pool + RAM hot cache). Pick 'none' for instant boot (~1-2 min), or pre-warm a combo right away."
+zh-CN = "G4 96GB 支持多个模型同时常驻显存（超出预算自动退到系统内存热缓存，2-4 秒切回）。选 none 启动最快，首次对话时自动加载。"
+zh-TW = "G4 96GB 支援多模型同時常駐顯存；選 none 啟動最快，首次對話自動載入。"
+
+[[inputs]]
+id = "extra_loras"
+type = "text"
+[inputs.label]
+en = "Extra Hugging Face LoRAs (optional)"
+zh-CN = "额外 LoRA（可选，逗号或换行分隔）"
+zh-TW = "額外 LoRA（選填，逗號或換行分隔）"
+[inputs.help]
+en = "Enter Hugging Face LoRA URLs or owner/repo:file.safetensors (e.g. chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1:chatrlabs-omni-lora-v0.1-bf16.safetensors). Switch anytime in chat via --lora <name> --lora-scale 0.8."
+zh-CN = "支持粘贴 Hugging Face 文件直链或 owner/repo:文件名.safetensors，启动时自动下载；聊天中可用 --lora 名称 --lora-scale 0.8 随时热切换或 --lora off 关闭。"
+zh-TW = "支援貼上 Hugging Face 直鏈或 owner/repo:檔名.safetensors，聊天中可用 --lora 熱切換。"
 
 [[inputs]]
 id = "default_ar"
 type = "select"
-options = ["1:1", "9:16", "16:9", "3:4", "4:3"]
+options = ["3:4", "9:16", "1:1", "16:9", "4:3"]
 default = "3:4"
 [inputs.label]
 en = "Default aspect ratio"
 zh-CN = "默认画面比例"
 zh-TW = "預設畫面比例"
 [inputs.help]
-en = "Can also be overridden per message in chat using --ar 9:16 / --ar 16:9 / --steps 20 / --seed 42."
-zh-CN = "聊天时也可随时用指令覆盖，例如：--ar 9:16 --steps 20 --seed 42 --frames 49。"
-zh-TW = "聊天時也可隨時用指令覆蓋，例如：--ar 9:16 --steps 20 --seed 42。"
+en = "Override in chat anytime: --ar 9:16 --steps 20 --seed 42 --frames 49 --last --lora <name>."
+zh-CN = "聊天指令随时覆盖：--ar 9:16 --steps 20 --seed 42 --frames 49 --last --lora 名称；发 /status 查看显存常驻状态与 LoRA 列表。"
+zh-TW = "聊天指令隨時覆蓋：--ar 9:16 --steps 20 --last --lora 名稱；發 /status 查看顯存狀態。"
 
 [[inputs]]
 id = "admin_email"
@@ -107,16 +115,16 @@ script = "worker.py"
 [[stages]]
 id = "setup"
 [stages.label]
-en = "Install diffusers & Open WebUI"
-zh-CN = "安装 diffusers 媒体引擎与 Open WebUI"
-zh-TW = "安裝 diffusers 媒體引擎與 Open WebUI"
+en = "Install diffusers, LoRA & Open WebUI"
+zh-CN = "安装 diffusers、LoRA 引擎与 Open WebUI"
+zh-TW = "安裝 diffusers、LoRA 引擎與 Open WebUI"
 
 [[stages]]
 id = "gateway"
 [stages.label]
-en = "Start conversational Image/Video gateway"
-zh-CN = "启动对话式生图/生视频网关"
-zh-TW = "啟動對話式生圖/生影片閘道"
+en = "Start multi-model Image/Video gateway"
+zh-CN = "启动多模型常驻生图/生视频网关"
+zh-TW = "啟動多模型常駐生圖/生影片閘道"
 
 [[stages]]
 id = "server"
@@ -133,5 +141,5 @@ health = "/health"
 kind = "http"
 [endpoints.label]
 en = "Open WebUI Media Studio"
-zh-CN = "Open WebUI 对话式生图/生视频"
-zh-TW = "Open WebUI 對話式生圖/生影片"
+zh-CN = "Open WebUI 生图 / LoRA / 生视频"
+zh-TW = "Open WebUI 生圖 / LoRA / 生影片"

@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Conversational Uncensored Image & Video Studio (Open WebUI) worker for Colab Playground.
+"""All-in-One Conversational Uncensored Image + LoRA + Video Studio (Open WebUI).
 
-Exposes 8 uncensored open-weight image/edit/video diffusers models as OpenAI-compatible
-chat models behind Open WebUI 0.12.3 so the user can generate images, edit uploaded
-photos, and generate MP4 videos directly in chat without ComfyUI.
+Upgraded for NVIDIA G4 (96 GB VRAM):
+- Multi-model GPU LRU resident pool (keeps multiple image + video models on GPU at once)
+  plus System RAM hot cache (2-4s restore instead of disk reload when VRAM budget is full).
+- Pre-downloaded custom Hugging Face LoRAs + chat hot-swapping (--lora / --lora-scale / --lora off).
+- Seamless Image -> Video chaining:
+  * `--last` in any video/edit model reuses the last generated image automatically.
+  * `studio-t2i-to-video` generates a high-res image (+ LoRA) and feeds it straight into
+    the video model, returning BOTH image and playable H.264 MP4 in one chat bubble.
+- `/status` and `/loras` chat commands for instant VRAM/pool/LoRA inspection.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -25,8 +32,9 @@ RUN_DIR = Path(E("PLUGIN_RUN_DIR", "/root/.colab-playground/runs/manual"))
 STATUS_FILE = Path(E("PLUGIN_STATUS_FILE", str(RUN_DIR / "status.json")))
 HEARTBEAT = E("PLUGIN_HEARTBEAT", "")
 
-PRELOAD_RAW = (E("PLUGIN_INPUT_PRELOAD_MODEL", "none") or "none").strip()
-PRELOAD_MODEL = PRELOAD_RAW.split(" ", 1)[0].strip()
+PRELOAD_RAW = (E("PLUGIN_INPUT_PRELOAD_BUNDLE", "none") or "none").strip()
+PRELOAD_BUNDLE = PRELOAD_RAW.split(" ", 1)[0].strip()
+EXTRA_LORAS_RAW = (E("PLUGIN_INPUT_EXTRA_LORAS", "") or "").strip()
 DEFAULT_AR = (E("PLUGIN_INPUT_DEFAULT_AR", "3:4") or "3:4").strip()
 ADMIN_EMAIL = (E("PLUGIN_INPUT_ADMIN_EMAIL", "rick@example.com") or "rick@example.com").strip()
 ADMIN_PASSWORD = (E("PLUGIN_INPUT_ADMIN_PASSWORD", "") or "").strip()
@@ -38,10 +46,19 @@ OW_ROOT = Path("/content/open-webui")
 OW_ENV = OW_ROOT / "venv312"
 MEDIA_ROOT = Path("/content/media-studio")
 MEDIA_OUT = MEDIA_ROOT / "outputs"
+LORA_DIR = MEDIA_ROOT / "loras"
 OPENWEBUI_VERSION = "0.12.3"
 
 API_HOST = "127.0.0.1"
 OW_HOST = "127.0.0.1"
+
+BUNDLE_MODELS: dict[str, list[str]] = {
+    "none": [],
+    "g4-gold": ["qwen-image-2.1-uncensored", "wan2.2-ti2v-5b"],
+    "g4-fast": ["z-image-turbo", "wan2.2-ti2v-5b"],
+    "g4-triple": ["qwen-image-2.1-uncensored", "sdxl-nsfw-uncensored", "wan2.2-ti2v-5b"],
+    "g4-14b": ["qwen-image-2.1-uncensored", "wan2.2-i2v-a14b"],
+}
 
 _status_lock = threading.Lock()
 _stop_event = threading.Event()
@@ -139,6 +156,7 @@ def query_gpu() -> dict[str, Any]:
 def ensure_media_packages() -> None:
     MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
     MEDIA_OUT.mkdir(parents=True, exist_ok=True)
+    LORA_DIR.mkdir(parents=True, exist_ok=True)
     ok_file = MEDIA_ROOT / "deps.ok"
     if ok_file.is_file():
         log_step("Reusing installed diffusers & gateway dependencies.")
@@ -169,6 +187,45 @@ def ensure_media_packages() -> None:
     else:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], check=True)
     ok_file.write_text("ok\n", encoding="utf-8")
+
+
+def download_extra_loras() -> list[str]:
+    if not EXTRA_LORAS_RAW:
+        return []
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    token_arg: Any = HF_TOKEN if HF_TOKEN else False
+    items = [s.strip() for s in re.split(r"[\n,;]+", EXTRA_LORAS_RAW) if s.strip()]
+    saved: list[str] = []
+    for item in items:
+        try:
+            m_url = re.match(
+                r"^https?://huggingface\.co/([^/]+/[^/]+)/(?:blob|resolve)/[^/]+/(.+\.safetensors)$",
+                item,
+            )
+            if m_url:
+                repo, filename = m_url.group(1), m_url.group(2)
+            elif ":" in item and not item.startswith("http"):
+                repo, filename = item.split(":", 1)
+                repo, filename = repo.strip(), filename.strip()
+            else:
+                repo = item.rstrip("/")
+                info = HfApi(token=token_arg).model_info(repo)
+                cands = [s.rfilename for s in info.siblings if s.rfilename.endswith(".safetensors")]
+                if not cands:
+                    log_step(f"LoRA repo {repo} has no .safetensors files, skipping.")
+                    continue
+                filename = cands[0]
+            log_step(f"Downloading LoRA {repo}/{filename}...")
+            local = hf_hub_download(repo_id=repo, filename=filename, token=token_arg)
+            dest = LORA_DIR / Path(filename).name
+            shutil.copy2(local, dest)
+            saved.append(dest.name)
+            log_step(f"Installed LoRA: {dest.name}")
+        except Exception as exc:
+            log_step(f"Warning: failed to download LoRA '{item}': {exc}")
+    return saved
 
 
 def ensure_openwebui_installed() -> None:
@@ -206,7 +263,7 @@ def ensure_openwebui_installed() -> None:
 
 
 MEDIA_SERVER_CODE = r'''#!/usr/bin/env python3
-"""OpenAI-compatible Conversational Uncensored Image & Video Gateway."""
+"""OpenAI-compatible Multi-Model Resident Image + LoRA + Video Studio Gateway."""
 
 from __future__ import annotations
 
@@ -221,6 +278,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
@@ -233,7 +291,9 @@ os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
 DEFAULT_AR = os.environ.get("MEDIA_DEFAULT_AR", "3:4")
 OUT_DIR = Path(os.environ.get("MEDIA_OUT_DIR", "/content/media-studio/outputs"))
+LORA_DIR = Path(os.environ.get("MEDIA_LORA_DIR", "/content/media-studio/loras"))
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+LORA_DIR.mkdir(parents=True, exist_ok=True)
 
 AR_IMAGE = {
     "1:1": (1024, 1024),
@@ -252,12 +312,13 @@ AR_VIDEO = {
 }
 
 MODELS: dict[str, dict[str, Any]] = {
-    "z-image-turbo": {
-        "repo": "Tongyi-MAI/Z-Image-Turbo",
-        "kind": "t2i",
-        "steps": 9,
-        "guidance": 0.0,
-        "desc": "Z-Image-Turbo (极速8步中英文文生图)",
+    "studio-t2i-to-video": {
+        "repo": "composite",
+        "kind": "t2i2v",
+        "img_model": "qwen-image-2.1-uncensored",
+        "vid_model": "wan2.2-ti2v-5b",
+        "est_gb": 0.0,
+        "desc": "一条龙：生图 (+LoRA) -> 自动转动态视频",
     },
     "qwen-image-2.1-uncensored": {
         "repo": "Qwen/Qwen-Image-2.1",
@@ -266,21 +327,32 @@ MODELS: dict[str, dict[str, Any]] = {
         "kind": "t2i",
         "steps": 8,
         "guidance": 3.5,
-        "desc": "Qwen-Image-2.1 + Uncensored 8-step LoRA",
+        "est_gb": 30.0,
+        "desc": "Qwen-Image-2.1 + 未审查 8-step LoRA",
+    },
+    "z-image-turbo": {
+        "repo": "Tongyi-MAI/Z-Image-Turbo",
+        "kind": "t2i",
+        "steps": 9,
+        "guidance": 0.0,
+        "est_gb": 17.0,
+        "desc": "Z-Image-Turbo (极速 8 步中英文文生图)",
     },
     "qwen-image-edit-2511": {
         "repo": "Qwen/Qwen-Image-Edit-2511",
         "kind": "i2i",
         "steps": 24,
         "guidance": 4.0,
-        "desc": "Qwen-Image-Edit-2511 (上传图片对话修图)",
+        "est_gb": 30.0,
+        "desc": "Qwen-Image-Edit-2511 (传图或 --last 对话修图)",
     },
     "sdxl-nsfw-uncensored": {
         "repo": "Heartsync/NSFW-Uncensored",
         "kind": "t2i",
         "steps": 24,
         "guidance": 6.5,
-        "desc": "SDXL NSFW Uncensored (极速无审查文生图)",
+        "est_gb": 7.5,
+        "desc": "SDXL NSFW Uncensored (3 秒极速无审查文生图)",
     },
     "wan2.2-ti2v-5b": {
         "repo": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
@@ -289,7 +361,8 @@ MODELS: dict[str, dict[str, Any]] = {
         "guidance": 5.0,
         "frames": 49,
         "fps": 16,
-        "desc": "Wan2.2-TI2V-5B (文生视频 / 传图生视频)",
+        "est_gb": 20.0,
+        "desc": "Wan2.2-TI2V-5B (文生视频 / 传图或 --last 图生视频)",
     },
     "wan2.1-t2v-1.3b": {
         "repo": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
@@ -298,6 +371,7 @@ MODELS: dict[str, dict[str, Any]] = {
         "guidance": 5.0,
         "frames": 49,
         "fps": 16,
+        "est_gb": 9.0,
         "desc": "Wan2.1-T2V-1.3B (轻量高速文生视频)",
     },
     "wan2.2-t2v-a14b": {
@@ -307,6 +381,7 @@ MODELS: dict[str, dict[str, Any]] = {
         "guidance": 4.0,
         "frames": 49,
         "fps": 16,
+        "est_gb": 52.0,
         "desc": "Wan2.2-T2V-A14B (14B MoE 旗舰文生视频 [G4 96GB])",
     },
     "wan2.2-i2v-a14b": {
@@ -316,19 +391,23 @@ MODELS: dict[str, dict[str, Any]] = {
         "guidance": 4.0,
         "frames": 49,
         "fps": 16,
-        "desc": "Wan2.2-I2V-A14B (14B MoE 旗舰图生视频 [G4 96GB])",
+        "est_gb": 52.0,
+        "desc": "Wan2.2-I2V-A14B (14B MoE 旗舰图生视频，支持 --last [G4 96GB])",
     },
 }
 
 _lock = threading.Lock()
-_active_id: Optional[str] = None
-_active_pipe: Any = None
+_gpu_pool: OrderedDict[str, Any] = OrderedDict()
+_ram_pool: OrderedDict[str, Any] = OrderedDict()
+_pipe_lora: dict[str, str] = {}
+_last_image: Optional[Image.Image] = None
+_last_image_meta: str = ""
 _busy = False
 
-app = FastAPI(title="Uncensored Media Studio Gateway")
+app = FastAPI(title="Uncensored Multi-Model Media Studio Gateway")
 
 
-def _vram_gb() -> float:
+def _vram_total_gb() -> float:
     if not torch.cuda.is_available():
         return 0.0
     try:
@@ -337,33 +416,75 @@ def _vram_gb() -> float:
         return 24.0
 
 
-def _unload_pipe() -> None:
-    global _active_id, _active_pipe
-    if _active_pipe is not None:
+def _vram_used_gb() -> float:
+    if not torch.cuda.is_available():
+        return 0.0
+    try:
+        return torch.cuda.memory_allocated(0) / (1024**3)
+    except Exception:
+        return 0.0
+
+
+def _gpu_budget_gb() -> float:
+    total = _vram_total_gb()
+    if total <= 0:
+        return 0.0
+    # Leave ~18-20 GB headroom on G4 96GB for diffusion activations & VAE decode
+    return max(12.0, total - max(18.0, total * 0.20))
+
+
+def _evict_lru_to_ram(needed_gb: float) -> None:
+    budget = _gpu_budget_gb()
+    while _gpu_pool:
+        current_est = sum(MODELS[m]["est_gb"] for m in _gpu_pool)
+        if current_est + needed_gb <= budget:
+            break
+        old_id, old_pipe = _gpu_pool.popitem(last=False)
+        print(f"[media-gateway] Moving {old_id} GPU -> RAM hot cache...", flush=True)
         try:
-            _active_pipe.to("cpu")
+            old_pipe.to("cpu")
+            _ram_pool[old_id] = old_pipe
+            _ram_pool.move_to_end(old_id)
+            while len(_ram_pool) > 2:
+                drop_id, _ = _ram_pool.popitem(last=False)
+                print(f"[media-gateway] Dropping {drop_id} from RAM cache.", flush=True)
         except Exception:
             pass
-        _active_pipe = None
-        _active_id = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
 
 def load_pipeline(model_id: str) -> Any:
-    global _active_id, _active_pipe
-    if model_id not in MODELS:
-        raise ValueError(f"Unknown model: {model_id}")
-    if _active_id == model_id and _active_pipe is not None:
-        return _active_pipe
+    if model_id not in MODELS or MODELS[model_id]["kind"] == "t2i2v":
+        raise ValueError(f"Invalid direct model: {model_id}")
 
-    _unload_pipe()
+    if model_id in _gpu_pool:
+        _gpu_pool.move_to_end(model_id)
+        return _gpu_pool[model_id]
+
     cfg = MODELS[model_id]
+    needed = float(cfg.get("est_gb", 20.0))
+    total_vram = _vram_total_gb()
+    _evict_lru_to_ram(needed)
+
+    if model_id in _ram_pool:
+        pipe = _ram_pool.pop(model_id)
+        print(f"[media-gateway] Restoring {model_id} RAM -> GPU...", flush=True)
+        if torch.cuda.is_available():
+            if total_vram >= needed + 12.0:
+                pipe.to("cuda")
+            else:
+                try:
+                    pipe.enable_model_cpu_offload()
+                except Exception:
+                    pipe.to("cuda")
+        _gpu_pool[model_id] = pipe
+        return pipe
+
     repo = cfg["repo"]
-    vram = _vram_gb()
     dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
-    print(f"[media-gateway] Loading {model_id} ({repo}) on GPU ({vram:.1f} GB VRAM)...", flush=True)
+    print(f"[media-gateway] Loading {model_id} ({repo}) on GPU ({total_vram:.1f} GB VRAM)...", flush=True)
 
     from diffusers import DiffusionPipeline
 
@@ -385,12 +506,13 @@ def load_pipeline(model_id: str) -> Any:
                 weight_name=cfg["lora_weight"],
                 token=HF_TOKEN,
             )
-            print(f"[media-gateway] Loaded uncensored LoRA {cfg['lora_weight']}", flush=True)
+            _pipe_lora[model_id] = f"{cfg['lora_weight']} (default)"
+            print(f"[media-gateway] Loaded default LoRA {cfg['lora_weight']}", flush=True)
         except Exception as exc:
-            print(f"[media-gateway] Warning: LoRA load failed ({exc}), using base weights.", flush=True)
+            print(f"[media-gateway] Warning: default LoRA failed ({exc})", flush=True)
 
     if torch.cuda.is_available():
-        if vram >= 70.0 and model_id not in ("wan2.2-t2v-a14b", "wan2.2-i2v-a14b"):
+        if total_vram >= needed + 12.0:
             pipe.to("cuda")
         else:
             try:
@@ -403,10 +525,56 @@ def load_pipeline(model_id: str) -> Any:
             except Exception:
                 pass
 
-    _active_id = model_id
-    _active_pipe = pipe
-    print(f"[media-gateway] Ready: {model_id}", flush=True)
+    _gpu_pool[model_id] = pipe
+    print(f"[media-gateway] Resident on GPU: {list(_gpu_pool.keys())}", flush=True)
     return pipe
+
+
+def _available_loras() -> list[Path]:
+    return sorted(LORA_DIR.glob("*.safetensors"))
+
+
+def _apply_chat_lora(pipe: Any, model_id: str, lora_arg: Optional[str], lora_scale: float) -> str:
+    if not lora_arg:
+        return _pipe_lora.get(model_id, "none")
+    if lora_arg.lower() in ("off", "none", "clear"):
+        if hasattr(pipe, "unload_lora_weights"):
+            try:
+                pipe.unload_lora_weights()
+            except Exception:
+                pass
+        _pipe_lora[model_id] = "off"
+        return "off"
+
+    # Match local downloaded LoRA first
+    chosen_local: Optional[Path] = None
+    low = lora_arg.lower()
+    for p in _available_loras():
+        if p.name.lower() == low or p.stem.lower() == low or low in p.name.lower():
+            chosen_local = p
+            break
+
+    if hasattr(pipe, "unload_lora_weights"):
+        try:
+            pipe.unload_lora_weights()
+        except Exception:
+            pass
+
+    if chosen_local is not None:
+        pipe.load_lora_weights(str(chosen_local.parent), weight_name=chosen_local.name)
+        label = f"{chosen_local.name} (scale={lora_scale})"
+    elif ":" in lora_arg:
+        repo, weight = lora_arg.split(":", 1)
+        pipe.load_lora_weights(repo.strip(), weight_name=weight.strip(), token=HF_TOKEN)
+        label = f"{weight.strip()} (scale={lora_scale})"
+    else:
+        pipe.load_lora_weights(lora_arg, token=HF_TOKEN)
+        label = f"{lora_arg} (scale={lora_scale})"
+
+    if hasattr(pipe, "fuse_lora"):
+        pass
+    _pipe_lora[model_id] = label
+    return label
 
 
 def _extract_prompt_and_image(messages: list[dict[str, Any]]) -> tuple[str, Optional[Image.Image]]:
@@ -440,14 +608,27 @@ def _parse_directives(raw_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
     frames = int(cfg.get("frames", 49))
     seed = int.from_bytes(os.urandom(4), "big") % (2**31 - 1)
     neg = ""
+    use_last = False
+    lora: Optional[str] = None
+    lora_scale = 0.85
+    img_model = cfg.get("img_model", "qwen-image-2.1-uncensored")
+    vid_model = cfg.get("vid_model", "wan2.2-ti2v-5b")
 
     text = raw_prompt
+    if re.search(r"(?:^|\s)--last(?:\s|$)", text):
+        use_last = True
+        text = re.sub(r"(?:^|\s)--last(?:\s|$)", " ", text).strip()
+
     for flag, pattern in [
         ("ar", r"--ar\s+([0-9]+:[0-9]+)"),
         ("steps", r"--steps\s+(\d+)"),
         ("guidance", r"--guidance\s+([0-9.]+)"),
         ("frames", r"--frames\s+(\d+)"),
         ("seed", r"--seed\s+(\d+)"),
+        ("lora_scale", r"--lora-scale\s+([0-9.]+)"),
+        ("lora", r"--lora\s+(\S+)"),
+        ("img_model", r"--img-model\s+(\S+)"),
+        ("vid_model", r"--vid-model\s+(\S+)"),
     ]:
         m = re.search(pattern, text)
         if m:
@@ -462,6 +643,14 @@ def _parse_directives(raw_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
                 frames = max(17, min(97, int(val)))
             elif flag == "seed":
                 seed = int(val)
+            elif flag == "lora_scale":
+                lora_scale = max(0.0, min(2.0, float(val)))
+            elif flag == "lora":
+                lora = val
+            elif flag == "img_model" and val in MODELS:
+                img_model = val
+            elif flag == "vid_model" and val in MODELS:
+                vid_model = val
             text = (text[: m.start()] + text[m.end() :]).strip()
 
     m_neg = re.search(r"--neg\s+(.+)$", text)
@@ -477,6 +666,11 @@ def _parse_directives(raw_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
         "frames": frames,
         "seed": seed,
         "neg": neg,
+        "use_last": use_last,
+        "lora": lora,
+        "lora_scale": lora_scale,
+        "img_model": img_model,
+        "vid_model": vid_model,
     }
 
 
@@ -522,105 +716,175 @@ def _encode_mp4_h264(frames: Any, fps: int) -> bytes:
         return raw_mp4.read_bytes()
 
 
+def _status_markdown() -> str:
+    loras = [p.name for p in _available_loras()]
+    return (
+        f"### Media Studio 显存与模型池状态\n"
+        f"- **GPU 显存**: `{_vram_used_gb():.1f} / {_vram_total_gb():.1f} GB`（常驻预算 `{_gpu_budget_gb():.1f} GB`）\n"
+        f"- **当前常驻 GPU 模型（0 秒切换）**: `{list(_gpu_pool.keys()) or ['无']}`\n"
+        f"- **系统内存热缓存（2-4 秒切回）**: `{list(_ram_pool.keys()) or ['无']}`\n"
+        f"- **已下载自定义 LoRA**: `{loras or ['无（也可聊天直接 --lora owner/repo:file.safetensors）']}`\n"
+        f"- **最近生成首帧 (`--last`)**: `{_last_image_meta or '暂无'}`\n"
+        f"- **常用指令**: `--ar 9:16` · `--steps 20` · `--frames 49` · `--seed 42` · `--last` · `--lora 名称 --lora-scale 0.8` · `--lora off`"
+    )
+
+
+def _generate_image_locked(model_id: str, opts: dict[str, Any], ref_image: Optional[Image.Image]) -> tuple[Image.Image, str, str]:
+    global _last_image, _last_image_meta
+    cfg = MODELS[model_id]
+    kind = cfg["kind"]
+    t0 = time.time()
+    pipe = load_pipeline(model_id)
+    lora_label = _apply_chat_lora(pipe, model_id, opts.get("lora"), float(opts.get("lora_scale", 0.85)))
+    gen_device = "cuda" if torch.cuda.is_available() else "cpu"
+    generator = torch.Generator(device=gen_device).manual_seed(opts["seed"])
+    w, h = AR_IMAGE.get(opts["ar"], (896, 1152))
+    steps = opts["steps"] if "--steps" in opts.get("_raw", "") else int(cfg.get("steps", opts["steps"]))
+    guidance = float(cfg.get("guidance", opts["guidance"]))
+
+    call_kwargs: dict[str, Any] = {
+        "prompt": opts["prompt"],
+        "num_inference_steps": steps,
+        "generator": generator,
+    }
+    if kind == "i2i" and ref_image is not None:
+        call_kwargs["image"] = ref_image
+    else:
+        call_kwargs["width"] = w
+        call_kwargs["height"] = h
+    if guidance >= 0:
+        call_kwargs["guidance_scale"] = guidance
+    if opts["neg"]:
+        call_kwargs["negative_prompt"] = opts["neg"]
+    if opts.get("lora") and opts["lora"].lower() not in ("off", "none", "clear"):
+        call_kwargs["cross_attention_kwargs"] = {"scale": float(opts.get("lora_scale", 0.85))}
+
+    try:
+        result = pipe(**call_kwargs)
+    except TypeError:
+        call_kwargs.pop("cross_attention_kwargs", None)
+        call_kwargs.pop("negative_prompt", None)
+        result = pipe(**call_kwargs)
+
+    img = result.images[0]
+    fname = f"{int(time.time())}_{model_id}_{opts['seed']}.png"
+    img.save(OUT_DIR / fname)
+    _last_image = img
+    _last_image_meta = f"{fname} ({img.width}x{img.height}, {model_id})"
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    dt = time.time() - t0
+    md = (
+        f"![generated](data:image/png;base64,{b64})\n\n"
+        f"**生图**: `{model_id}` | **LoRA**: `{lora_label}` | **尺寸**: `{img.width}x{img.height}` | "
+        f"**步数**: `{steps}` | **Seed**: `{opts['seed']}` | **耗时**: `{dt:.1f}s` "
+        f"（后续切视频模型可直接加 `--last` 接此图）"
+    )
+    return img, md, fname
+
+
+def _generate_video_locked(model_id: str, opts: dict[str, Any], ref_image: Optional[Image.Image]) -> str:
+    cfg = MODELS[model_id]
+    kind = cfg["kind"]
+    t0 = time.time()
+    pipe = load_pipeline(model_id)
+    gen_device = "cuda" if torch.cuda.is_available() else "cpu"
+    generator = torch.Generator(device=gen_device).manual_seed(opts["seed"])
+    w, h = AR_VIDEO.get(opts["ar"], (480, 832))
+    steps = opts["steps"] if "--steps" in opts.get("_raw", "") else int(cfg.get("steps", opts["steps"]))
+    guidance = float(cfg.get("guidance", opts["guidance"]))
+
+    call_kwargs: dict[str, Any] = {
+        "prompt": opts["prompt"],
+        "num_inference_steps": steps,
+        "guidance_scale": guidance,
+        "num_frames": opts["frames"],
+        "generator": generator,
+    }
+    if ref_image is not None and kind in ("i2v", "ti2v"):
+        call_kwargs["image"] = ref_image.resize((w, h))
+    else:
+        call_kwargs["width"] = w
+        call_kwargs["height"] = h
+    if opts["neg"]:
+        call_kwargs["negative_prompt"] = opts["neg"]
+
+    try:
+        result = pipe(**call_kwargs)
+    except TypeError:
+        call_kwargs.pop("negative_prompt", None)
+        result = pipe(**call_kwargs)
+
+    frames = result.frames[0]
+    mp4_bytes = _encode_mp4_h264(frames, int(cfg.get("fps", 16)))
+    fname = f"{int(time.time())}_{model_id}_{opts['seed']}.mp4"
+    (OUT_DIR / fname).write_bytes(mp4_bytes)
+    b64 = base64.b64encode(mp4_bytes).decode("ascii")
+    dt = time.time() - t0
+    return (
+        f'<video controls autoplay loop playsinline style="max-width:100%;border-radius:12px;" '
+        f'src="data:video/mp4;base64,{b64}"></video>\n\n'
+        f"**生视频**: `{model_id}` | **分辨率**: `{w}x{h}` | **帧数**: `{opts['frames']}` | "
+        f"**Seed**: `{opts['seed']}` | **耗时**: `{dt:.1f}s` | 已保存至 `/content/media-studio/outputs/{fname}`"
+    )
+
+
 def run_generation(model_id: str, prompt: str, ref_image: Optional[Image.Image]) -> str:
     global _busy
+    if prompt.strip().lower() in ("/status", "/loras", "/help"):
+        return _status_markdown()
+
     cfg = MODELS[model_id]
     opts = _parse_directives(prompt, cfg)
+    opts["_raw"] = prompt
     kind = cfg["kind"]
+
+    if ref_image is None and opts["use_last"] and _last_image is not None:
+        ref_image = _last_image
 
     if kind in ("i2i", "i2v") and ref_image is None:
         return (
-            f"模型 `{model_id}` 需要一张参考图：请直接在 Open WebUI 聊天框里**上传或粘贴一张图片**，"
-            f"再附上你的提示词发送即可。"
+            f"模型 `{model_id}` 需要一张参考图：请直接在 Open WebUI 聊天框**上传/粘贴图片**，"
+            f"或先用生图模型生成一张图，再在提示词里加上 `--last` 自动引用上一张图。"
         )
 
-    t0 = time.time()
     with _lock:
         _busy = True
         try:
-            pipe = load_pipeline(model_id)
-            gen_device = "cuda" if torch.cuda.is_available() else "cpu"
-            generator = torch.Generator(device=gen_device).manual_seed(opts["seed"])
-
+            if kind == "t2i2v":
+                img, img_md, _ = _generate_image_locked(opts["img_model"], opts, ref_image)
+                vid_md = _generate_video_locked(opts["vid_model"], opts, img)
+                return f"{img_md}\n\n---\n\n{vid_md}"
             if kind in ("t2i", "i2i"):
-                w, h = AR_IMAGE.get(opts["ar"], (896, 1152))
-                call_kwargs: dict[str, Any] = {
-                    "prompt": opts["prompt"],
-                    "num_inference_steps": opts["steps"],
-                    "generator": generator,
-                }
-                if kind == "i2i" and ref_image is not None:
-                    call_kwargs["image"] = ref_image
-                else:
-                    call_kwargs["width"] = w
-                    call_kwargs["height"] = h
-                if opts["guidance"] >= 0:
-                    call_kwargs["guidance_scale"] = opts["guidance"]
-                if opts["neg"]:
-                    call_kwargs["negative_prompt"] = opts["neg"]
-
-                try:
-                    result = pipe(**call_kwargs)
-                except TypeError:
-                    call_kwargs.pop("negative_prompt", None)
-                    result = pipe(**call_kwargs)
-
-                img = result.images[0]
-                fname = f"{int(time.time())}_{model_id}_{opts['seed']}.png"
-                img.save(OUT_DIR / fname)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                dt = time.time() - t0
-                return (
-                    f"![generated](data:image/png;base64,{b64})\n\n"
-                    f"**模型**: `{model_id}` | **尺寸**: `{img.width}x{img.height}` | "
-                    f"**步数**: `{opts['steps']}` | **Seed**: `{opts['seed']}` | "
-                    f"**耗时**: `{dt:.1f}s` | 已保存至 `/content/media-studio/outputs/{fname}`"
-                )
-
-            # Video generation (t2v / i2v / ti2v)
-            w, h = AR_VIDEO.get(opts["ar"], (480, 832))
-            call_kwargs = {
-                "prompt": opts["prompt"],
-                "num_inference_steps": opts["steps"],
-                "guidance_scale": opts["guidance"],
-                "num_frames": opts["frames"],
-                "generator": generator,
-            }
-            if ref_image is not None and kind in ("i2v", "ti2v"):
-                call_kwargs["image"] = ref_image.resize((w, h))
-            else:
-                call_kwargs["width"] = w
-                call_kwargs["height"] = h
-            if opts["neg"]:
-                call_kwargs["negative_prompt"] = opts["neg"]
-
-            try:
-                result = pipe(**call_kwargs)
-            except TypeError:
-                call_kwargs.pop("negative_prompt", None)
-                result = pipe(**call_kwargs)
-
-            frames = result.frames[0]
-            mp4_bytes = _encode_mp4_h264(frames, int(cfg.get("fps", 16)))
-            fname = f"{int(time.time())}_{model_id}_{opts['seed']}.mp4"
-            (OUT_DIR / fname).write_bytes(mp4_bytes)
-            b64 = base64.b64encode(mp4_bytes).decode("ascii")
-            dt = time.time() - t0
-            return (
-                f'<video controls autoplay loop playsinline style="max-width:100%;border-radius:12px;" '
-                f'src="data:video/mp4;base64,{b64}"></video>\n\n'
-                f"**模型**: `{model_id}` | **分辨率**: `{w}x{h}` | **帧数**: `{opts['frames']}` | "
-                f"**Seed**: `{opts['seed']}` | **耗时**: `{dt:.1f}s` | 已保存至 `/content/media-studio/outputs/{fname}`"
-            )
+                _, md, _ = _generate_image_locked(model_id, opts, ref_image)
+                return md
+            return _generate_video_locked(model_id, opts, ref_image)
         finally:
             _busy = False
 
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "active_model": _active_id, "busy": _busy}
+    return {
+        "status": "ok",
+        "gpu_resident": list(_gpu_pool.keys()),
+        "ram_cached": list(_ram_pool.keys()),
+        "busy": _busy,
+    }
+
+
+@app.post("/internal/preload")
+async def preload_models(request: Request):
+    body = await request.json()
+    mids = body.get("models") or []
+    loaded = []
+    with _lock:
+        for mid in mids:
+            if mid in MODELS and MODELS[mid]["kind"] != "t2i2v":
+                load_pipeline(mid)
+                loaded.append(mid)
+    return {"loaded": loaded, "gpu_resident": list(_gpu_pool.keys()), "ram_cached": list(_ram_pool.keys())}
 
 
 @app.get("/v1/models")
@@ -638,17 +902,17 @@ def list_models() -> dict[str, Any]:
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body = await request.json()
-    model_id = body.get("model") or "z-image-turbo"
+    model_id = body.get("model") or "qwen-image-2.1-uncensored"
     if model_id not in MODELS:
-        model_id = "z-image-turbo"
+        model_id = "qwen-image-2.1-uncensored"
     messages = body.get("messages") or []
     stream = bool(body.get("stream", False))
     prompt, ref_image = _extract_prompt_and_image(messages)
 
     if _is_openwebui_meta_task(prompt):
-        reply = '{"title": "Media Generation"}'
+        reply = '{"title": "Media Studio"}'
     elif not prompt:
-        reply = "请输入提示词（支持中文或英文），可选参数：`--ar 9:16 --steps 20 --seed 42 --frames 49`。"
+        reply = _status_markdown()
     else:
         try:
             reply = run_generation(model_id, prompt, ref_image)
@@ -700,9 +964,9 @@ async def chat_completions(request: Request):
 async def images_generations(request: Request):
     body = await request.json()
     prompt = str(body.get("prompt", "")).strip()
-    model_id = body.get("model") or "z-image-turbo"
-    if model_id not in MODELS or MODELS[model_id]["kind"] not in ("t2i",):
-        model_id = "z-image-turbo"
+    model_id = body.get("model") or "qwen-image-2.1-uncensored"
+    if model_id not in MODELS or MODELS[model_id]["kind"] != "t2i":
+        model_id = "qwen-image-2.1-uncensored"
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt is required")
     md = run_generation(model_id, prompt, None)
@@ -719,6 +983,7 @@ def start_gateway() -> subprocess.Popen:
     env = os.environ.copy()
     env["MEDIA_DEFAULT_AR"] = DEFAULT_AR
     env["MEDIA_OUT_DIR"] = str(MEDIA_OUT)
+    env["MEDIA_LORA_DIR"] = str(LORA_DIR)
     env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
     if HF_TOKEN:
         env["HF_TOKEN"] = HF_TOKEN
@@ -847,36 +1112,40 @@ def main() -> None:
     gpu = query_gpu()
     log_step(f"GPU: {gpu['name']} ({gpu['vram_total_mb']:.0f} MiB)")
 
+    installed_loras: list[str] = []
     try:
-        write_status("starting", "setup", "Installing diffusers & Open WebUI...", 0.15)
+        write_status("starting", "setup", "Installing diffusers, LoRA & Open WebUI...", 0.15)
         ensure_media_packages()
-        write_status("starting", "setup", "Installing Open WebUI...", 0.65)
+        if EXTRA_LORAS_RAW:
+            write_status("starting", "setup", "Downloading extra Hugging Face LoRAs...", 0.45)
+            installed_loras = download_extra_loras()
+        write_status("starting", "setup", "Installing Open WebUI...", 0.7)
         ensure_openwebui_installed()
     except Exception as exc:
         fail("setup", f"Dependency install failed: {exc}")
 
+    preloaded: list[str] = []
     try:
-        write_status("starting", "gateway", "Starting conversational Image/Video gateway...", 0.2)
+        write_status("starting", "gateway", "Starting multi-model GPU resident gateway...", 0.2)
         gw_proc = start_gateway()
         wait_http(f"http://{API_HOST}:{API_PORT}/health", 120.0, gw_proc, "media-gateway")
-        if PRELOAD_MODEL and PRELOAD_MODEL != "none":
+        to_preload = BUNDLE_MODELS.get(PRELOAD_BUNDLE, [])
+        if to_preload:
             write_status(
                 "starting",
                 "gateway",
-                f"Preloading {PRELOAD_MODEL} weights into GPU...",
-                0.6,
+                f"Preloading multi-model bundle ({', '.join(to_preload)}) into GPU...",
+                0.55,
             )
             import requests
 
-            requests.post(
-                f"http://{API_HOST}:{API_PORT}/v1/chat/completions",
-                json={
-                    "model": PRELOAD_MODEL,
-                    "messages": [{"role": "user", "content": "a red apple on a wooden table --steps 4"}],
-                    "stream": False,
-                },
-                timeout=900,
+            r = requests.post(
+                f"http://{API_HOST}:{API_PORT}/internal/preload",
+                json={"models": to_preload},
+                timeout=1800,
             )
+            if r.ok:
+                preloaded = r.json().get("gpu_resident", [])
     except Exception as exc:
         fail("gateway", f"Media gateway failed: {exc}")
 
@@ -894,13 +1163,15 @@ def main() -> None:
     outputs = {
         "login_email": ADMIN_EMAIL,
         "login_password": password,
-        "models_available": "8 (Z-Image-Turbo, Qwen-Image-2.1 Uncensored, Qwen-Image-Edit-2511, SDXL NSFW, Wan2.2-TI2V-5B, Wan2.1-T2V-1.3B, Wan2.2-T2V-A14B, Wan2.2-I2V-A14B)",
-        "default_ar": DEFAULT_AR,
-        "prompt_flags": "--ar 9:16 --steps 20 --seed 42 --frames 49 --neg ...",
+        "preload_bundle": PRELOAD_BUNDLE,
+        "gpu_resident": ", ".join(preloaded) if preloaded else "on-demand (multi-model LRU pool)",
+        "installed_loras": ", ".join(installed_loras) if installed_loras else "default (chatrlabs-omni-turbo-8step)",
+        "chat_commands": "/status | --last | --lora <name> --lora-scale 0.8 | --ar 9:16 --steps 20 --frames 49",
         "gpu": gpu_now["name"],
+        "vram_used_mib": int(gpu_now["vram_used_mb"]),
         "vram_total_mib": int(gpu_now["vram_total_mb"]),
     }
-    write_status("ready", "server", "Open WebUI Media Studio is ready.", 1.0, outputs=outputs)
+    write_status("ready", "server", "Open WebUI Multi-Model Media Studio is ready.", 1.0, outputs=outputs)
     log_step(f"READY: Open WebUI on :{OW_PORT} -> Media Gateway on :{API_PORT}")
 
     while not _stop_event.wait(15.0):
