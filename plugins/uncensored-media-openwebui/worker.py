@@ -267,12 +267,14 @@ MEDIA_SERVER_CODE = r'''#!/usr/bin/env python3
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gc
 import inspect
 import io
 import json
 import os
+import queue
 import re
 import subprocess
 import tempfile
@@ -281,7 +283,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 from fastapi import FastAPI, HTTPException, Request
@@ -456,12 +458,18 @@ def _evict_lru_to_ram(needed_gb: float) -> None:
             torch.cuda.empty_cache()
 
 
-def load_pipeline(model_id: str) -> Any:
+def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -> Any:
+    def _say(msg: str) -> None:
+        print(f"[media-gateway] {msg}", flush=True)
+        if emit:
+            emit(msg)
+
     if model_id not in MODELS or MODELS[model_id]["kind"] == "t2i2v":
         raise ValueError(f"Invalid direct model: {model_id}")
 
     if model_id in _gpu_pool:
         _gpu_pool.move_to_end(model_id)
+        _say(f"⚡ 模型 `{model_id}` 已常驻 GPU，零等待切换")
         return _gpu_pool[model_id]
 
     cfg = MODELS[model_id]
@@ -471,7 +479,7 @@ def load_pipeline(model_id: str) -> Any:
 
     if model_id in _ram_pool:
         pipe = _ram_pool.pop(model_id)
-        print(f"[media-gateway] Restoring {model_id} RAM -> GPU...", flush=True)
+        _say(f"🔄 正在从系统内存热缓存恢复 `{model_id}` 到 GPU...")
         if torch.cuda.is_available():
             if total_vram >= needed + 12.0:
                 pipe.to("cuda")
@@ -481,11 +489,12 @@ def load_pipeline(model_id: str) -> Any:
                 except Exception:
                     pipe.to("cuda")
         _gpu_pool[model_id] = pipe
+        _say(f"✅ `{model_id}` 已恢复到 GPU")
         return pipe
 
     repo = cfg["repo"]
     dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
-    print(f"[media-gateway] Loading {model_id} ({repo}) on GPU ({total_vram:.1f} GB VRAM)...", flush=True)
+    _say(f"📦 正在下载/加载 `{model_id}` ({repo})，首次拉取大模型可能需要 1–3 分钟...")
 
     from diffusers import DiffusionPipeline
 
@@ -502,16 +511,17 @@ def load_pipeline(model_id: str) -> Any:
 
     if cfg.get("lora_repo"):
         try:
+            _say(f"🧩 正在加载默认未审查 LoRA `{cfg['lora_weight']}`...")
             pipe.load_lora_weights(
                 cfg["lora_repo"],
                 weight_name=cfg["lora_weight"],
                 token=HF_TOKEN,
             )
             _pipe_lora[model_id] = f"{cfg['lora_weight']} (default)"
-            print(f"[media-gateway] Loaded default LoRA {cfg['lora_weight']}", flush=True)
         except Exception as exc:
-            print(f"[media-gateway] Warning: default LoRA failed ({exc})", flush=True)
+            _say(f"⚠️ 默认 LoRA 加载失败（已回退底座权重）：{exc}")
 
+    _say(f"🚀 正在将 `{model_id}` 载入 GPU（{total_vram:.0f} GB VRAM）...")
     if torch.cuda.is_available():
         if total_vram >= needed + 12.0:
             pipe.to("cuda")
@@ -527,7 +537,7 @@ def load_pipeline(model_id: str) -> Any:
                 pass
 
     _gpu_pool[model_id] = pipe
-    print(f"[media-gateway] Resident on GPU: {list(_gpu_pool.keys())}", flush=True)
+    _say(f"✅ `{model_id}` 加载完成，当前常驻 GPU：{list(_gpu_pool.keys())}")
     return pipe
 
 
@@ -741,18 +751,40 @@ def _filter_pipe_kwargs(pipe: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in out.items() if k in params}
 
 
-def _generate_image_locked(model_id: str, opts: dict[str, Any], ref_image: Optional[Image.Image]) -> tuple[Image.Image, str, str]:
+def _make_step_cb(total_steps: int, t0: float, emit: Optional[Callable[[str], None]], every: int = 2):
+    if not emit:
+        return None
+
+    def _cb(_pipe: Any, step: int, _timestep: Any, callback_kwargs: dict[str, Any]) -> dict[str, Any]:
+        cur = step + 1
+        if cur == 1 or cur == total_steps or cur % every == 0:
+            pct = int(round(cur * 100.0 / max(1, total_steps)))
+            emit(f"🎨 推理进度：Step {cur}/{total_steps}（{pct}% · 已耗时 {time.time() - t0:.1f}s）")
+        return callback_kwargs
+
+    return _cb
+
+
+def _generate_image_locked(
+    model_id: str,
+    opts: dict[str, Any],
+    ref_image: Optional[Image.Image],
+    emit: Optional[Callable[[str], None]] = None,
+) -> tuple[Image.Image, str, str]:
     global _last_image, _last_image_meta
     cfg = MODELS[model_id]
     kind = cfg["kind"]
     t0 = time.time()
-    pipe = load_pipeline(model_id)
+    pipe = load_pipeline(model_id, emit=emit)
     lora_label = _apply_chat_lora(pipe, model_id, opts.get("lora"), float(opts.get("lora_scale", 0.85)))
     gen_device = "cuda" if torch.cuda.is_available() else "cpu"
     generator = torch.Generator(device=gen_device).manual_seed(opts["seed"])
     w, h = AR_IMAGE.get(opts["ar"], (896, 1152))
     steps = opts["steps"] if "--steps" in opts.get("_raw", "") else int(cfg.get("steps", opts["steps"]))
     guidance = float(cfg.get("guidance", opts["guidance"]))
+
+    if emit:
+        emit(f"🖌️ 开始生图 `{model_id}`（{w}x{h}, {steps} 步, Seed={opts['seed']}）...")
 
     call_kwargs: dict[str, Any] = {
         "prompt": opts["prompt"],
@@ -770,6 +802,9 @@ def _generate_image_locked(model_id: str, opts: dict[str, Any], ref_image: Optio
         call_kwargs["negative_prompt"] = opts["neg"]
     if opts.get("lora") and opts["lora"].lower() not in ("off", "none", "clear"):
         call_kwargs["cross_attention_kwargs"] = {"scale": float(opts.get("lora_scale", 0.85))}
+    step_cb = _make_step_cb(steps, t0, emit, every=max(1, steps // 4))
+    if step_cb is not None:
+        call_kwargs["callback_on_step_end"] = step_cb
 
     result = pipe(**_filter_pipe_kwargs(pipe, call_kwargs))
 
@@ -820,16 +855,24 @@ def _encode_animated_webp(frames: Any, fps: int) -> bytes:
     return buf.getvalue()
 
 
-def _generate_video_locked(model_id: str, opts: dict[str, Any], ref_image: Optional[Image.Image]) -> str:
+def _generate_video_locked(
+    model_id: str,
+    opts: dict[str, Any],
+    ref_image: Optional[Image.Image],
+    emit: Optional[Callable[[str], None]] = None,
+) -> str:
     cfg = MODELS[model_id]
     kind = cfg["kind"]
     t0 = time.time()
-    pipe = load_pipeline(model_id)
+    pipe = load_pipeline(model_id, emit=emit)
     gen_device = "cuda" if torch.cuda.is_available() else "cpu"
     generator = torch.Generator(device=gen_device).manual_seed(opts["seed"])
     w, h = AR_VIDEO.get(opts["ar"], (480, 832))
     steps = opts["steps"] if "--steps" in opts.get("_raw", "") else int(cfg.get("steps", opts["steps"]))
     guidance = float(cfg.get("guidance", opts["guidance"]))
+
+    if emit:
+        emit(f"🎬 开始生视频 `{model_id}`（{w}x{h}, {opts['frames']} 帧, {steps} 步）...")
 
     call_kwargs: dict[str, Any] = {
         "prompt": opts["prompt"],
@@ -845,9 +888,14 @@ def _generate_video_locked(model_id: str, opts: dict[str, Any], ref_image: Optio
         call_kwargs["height"] = h
     if opts["neg"]:
         call_kwargs["negative_prompt"] = opts["neg"]
+    step_cb = _make_step_cb(steps, t0, emit, every=max(2, steps // 7))
+    if step_cb is not None:
+        call_kwargs["callback_on_step_end"] = step_cb
 
     result = pipe(**_filter_pipe_kwargs(pipe, call_kwargs))
 
+    if emit:
+        emit("🎞️ 推理完成，正在编码动态 WebP 预览与高清 H.264 MP4...")
     frames = result.frames[0]
     fps = int(cfg.get("fps", 16))
     mp4_bytes = _encode_mp4_h264(frames, fps)
@@ -863,7 +911,12 @@ def _generate_video_locked(model_id: str, opts: dict[str, Any], ref_image: Optio
     )
 
 
-def run_generation(model_id: str, prompt: str, ref_image: Optional[Image.Image]) -> str:
+def run_generation(
+    model_id: str,
+    prompt: str,
+    ref_image: Optional[Image.Image],
+    emit: Optional[Callable[[str], None]] = None,
+) -> str:
     global _busy
     if prompt.strip().lower() in ("/status", "/loras", "/help"):
         return _status_markdown()
@@ -882,17 +935,20 @@ def run_generation(model_id: str, prompt: str, ref_image: Optional[Image.Image])
             f"或先用生图模型生成一张图，再在提示词里加上 `--last` 自动引用上一张图。"
         )
 
+    if _lock.locked() and emit:
+        emit("⏳ 前面还有一个任务正在占用 GPU，排队等待中...")
+
     with _lock:
         _busy = True
         try:
             if kind == "t2i2v":
-                img, img_md, _ = _generate_image_locked(opts["img_model"], opts, ref_image)
-                vid_md = _generate_video_locked(opts["vid_model"], opts, img)
+                img, img_md, _ = _generate_image_locked(opts["img_model"], opts, ref_image, emit=emit)
+                vid_md = _generate_video_locked(opts["vid_model"], opts, img, emit=emit)
                 return f"{img_md}\n\n---\n\n{vid_md}"
             if kind in ("t2i", "i2i"):
-                _, md, _ = _generate_image_locked(model_id, opts, ref_image)
+                _, md, _ = _generate_image_locked(model_id, opts, ref_image, emit=emit)
                 return md
-            return _generate_video_locked(model_id, opts, ref_image)
+            return _generate_video_locked(model_id, opts, ref_image, emit=emit)
         finally:
             _busy = False
 
@@ -952,53 +1008,89 @@ async def chat_completions(request: Request):
     stream = bool(body.get("stream", False))
     prompt, ref_image = _extract_prompt_and_image(messages)
 
-    if _is_openwebui_meta_task(prompt):
-        reply = '{"title": "Media Studio"}'
-    elif not prompt:
-        reply = _status_markdown()
-    else:
-        try:
-            reply = run_generation(model_id, prompt, ref_image)
-        except Exception as exc:
-            reply = f"生成失败：`{type(exc).__name__}: {exc}`"
-
     cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     now = int(time.time())
+
+    def _chunk(delta: dict[str, Any], finish: Optional[str] = None) -> str:
+        payload = {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "created": now,
+            "model": model_id,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    if _is_openwebui_meta_task(prompt) or not prompt or prompt.strip().lower() in ("/status", "/loras", "/help"):
+        if _is_openwebui_meta_task(prompt):
+            reply = '{"title": "Media Studio"}'
+        else:
+            reply = _status_markdown()
+        if not stream:
+            return JSONResponse(
+                {
+                    "id": cid,
+                    "object": "chat.completion",
+                    "created": now,
+                    "model": model_id,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+                }
+            )
+
+        async def _quick_sse():
+            yield _chunk({"role": "assistant", "content": reply})
+            yield _chunk({}, "stop")
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_quick_sse(), media_type="text/event-stream")
+
     if not stream:
+        try:
+            reply = await asyncio.to_thread(run_generation, model_id, prompt, ref_image, None)
+        except Exception as exc:
+            reply = f"生成失败：`{type(exc).__name__}: {exc}`"
         return JSONResponse(
             {
                 "id": cid,
                 "object": "chat.completion",
                 "created": now,
                 "model": model_id,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": reply},
-                        "finish_reason": "stop",
-                    }
-                ],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
             }
         )
 
-    def _sse():
-        chunk1 = {
-            "id": cid,
-            "object": "chat.completion.chunk",
-            "created": now,
-            "model": model_id,
-            "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": None}],
-        }
-        chunk2 = {
-            "id": cid,
-            "object": "chat.completion.chunk",
-            "created": now,
-            "model": model_id,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        }
-        yield f"data: {json.dumps(chunk1, ensure_ascii=False)}\n\n"
-        yield f"data: {json.dumps(chunk2, ensure_ascii=False)}\n\n"
-        yield "data: [DONE]\n\n"
+    ev_q: queue.Queue[tuple[str, str]] = queue.Queue()
+
+    def _worker() -> None:
+        try:
+            res = run_generation(model_id, prompt, ref_image, emit=lambda m: ev_q.put(("progress", m)))
+            ev_q.put(("done", res))
+        except Exception as exc:
+            ev_q.put(("done", f"生成失败：`{type(exc).__name__}: {exc}`"))
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    async def _sse():
+        t_start = time.time()
+        last_ping = t_start
+        yield _chunk({"role": "assistant", "content": f"<think>\n🚀 已收到请求，目标模型：`{model_id}`\n"})
+        while True:
+            try:
+                kind_ev, text = ev_q.get_nowait()
+            except queue.Empty:
+                if time.time() - last_ping >= 10.0:
+                    last_ping = time.time()
+                    yield _chunk({"content": f"⏳ 处理中（已耗时 {int(last_ping - t_start)}s）...\n"})
+                await asyncio.sleep(0.15)
+                continue
+            if kind_ev == "progress":
+                last_ping = time.time()
+                yield _chunk({"content": f"{text}\n"})
+            elif kind_ev == "done":
+                yield _chunk({"content": f"</think>\n\n{text}"})
+                yield _chunk({}, "stop")
+                yield "data: [DONE]\n\n"
+                break
 
     return StreamingResponse(_sse(), media_type="text/event-stream")
 
