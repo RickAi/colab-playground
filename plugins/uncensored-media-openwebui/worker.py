@@ -791,6 +791,35 @@ def _generate_image_locked(model_id: str, opts: dict[str, Any], ref_image: Optio
     return img, md, fname
 
 
+def _encode_animated_webp(frames: Any, fps: int) -> bytes:
+    import numpy as np
+
+    pil_frames: list[Image.Image] = []
+    for f in frames:
+        if isinstance(f, Image.Image):
+            pil_frames.append(f.convert("RGB"))
+        else:
+            arr = np.asarray(f)
+            if arr.dtype != np.uint8:
+                if arr.max() <= 1.05:
+                    arr = (arr.clip(0.0, 1.0) * 255.0).round().astype(np.uint8)
+                else:
+                    arr = arr.clip(0, 255).astype(np.uint8)
+            pil_frames.append(Image.fromarray(arr).convert("RGB"))
+    buf = io.BytesIO()
+    pil_frames[0].save(
+        buf,
+        format="WEBP",
+        save_all=True,
+        append_images=pil_frames[1:],
+        duration=max(30, int(round(1000.0 / max(1, fps)))),
+        loop=0,
+        quality=82,
+        method=4,
+    )
+    return buf.getvalue()
+
+
 def _generate_video_locked(model_id: str, opts: dict[str, Any], ref_image: Optional[Image.Image]) -> str:
     cfg = MODELS[model_id]
     kind = cfg["kind"]
@@ -820,16 +849,17 @@ def _generate_video_locked(model_id: str, opts: dict[str, Any], ref_image: Optio
     result = pipe(**_filter_pipe_kwargs(pipe, call_kwargs))
 
     frames = result.frames[0]
-    mp4_bytes = _encode_mp4_h264(frames, int(cfg.get("fps", 16)))
+    fps = int(cfg.get("fps", 16))
+    mp4_bytes = _encode_mp4_h264(frames, fps)
     fname = f"{int(time.time())}_{model_id}_{opts['seed']}.mp4"
     (OUT_DIR / fname).write_bytes(mp4_bytes)
-    b64 = base64.b64encode(mp4_bytes).decode("ascii")
+    webp_bytes = _encode_animated_webp(frames, fps)
+    b64 = base64.b64encode(webp_bytes).decode("ascii")
     dt = time.time() - t0
     return (
-        f'<video controls autoplay loop playsinline style="max-width:100%;border-radius:12px;" '
-        f'src="data:video/mp4;base64,{b64}"></video>\n\n'
-        f"**生视频**: `{model_id}` | **分辨率**: `{w}x{h}` | **帧数**: `{opts['frames']}` | "
-        f"**Seed**: `{opts['seed']}` | **耗时**: `{dt:.1f}s` | 已保存至 `/content/media-studio/outputs/{fname}`"
+        f"![video](data:image/webp;base64,{b64})\n\n"
+        f"**生视频**: `{model_id}` | **分辨率**: `{w}x{h}` | **帧数**: `{opts['frames']}` ({fps} fps) | "
+        f"**Seed**: `{opts['seed']}` | **耗时**: `{dt:.1f}s` | 原版 MP4 已保存至 `/content/media-studio/outputs/{fname}`"
     )
 
 
