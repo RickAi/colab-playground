@@ -269,6 +269,7 @@ from __future__ import annotations
 
 import base64
 import gc
+import inspect
 import io
 import json
 import os
@@ -729,6 +730,17 @@ def _status_markdown() -> str:
     )
 
 
+def _filter_pipe_kwargs(pipe: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    sig = inspect.signature(pipe.__call__)
+    params = sig.parameters
+    out = dict(kwargs)
+    if "guidance_scale" in out and "guidance_scale" not in params and "true_cfg_scale" in params:
+        out["true_cfg_scale"] = out.pop("guidance_scale")
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return out
+    return {k: v for k, v in out.items() if k in params}
+
+
 def _generate_image_locked(model_id: str, opts: dict[str, Any], ref_image: Optional[Image.Image]) -> tuple[Image.Image, str, str]:
     global _last_image, _last_image_meta
     cfg = MODELS[model_id]
@@ -759,12 +771,7 @@ def _generate_image_locked(model_id: str, opts: dict[str, Any], ref_image: Optio
     if opts.get("lora") and opts["lora"].lower() not in ("off", "none", "clear"):
         call_kwargs["cross_attention_kwargs"] = {"scale": float(opts.get("lora_scale", 0.85))}
 
-    try:
-        result = pipe(**call_kwargs)
-    except TypeError:
-        call_kwargs.pop("cross_attention_kwargs", None)
-        call_kwargs.pop("negative_prompt", None)
-        result = pipe(**call_kwargs)
+    result = pipe(**_filter_pipe_kwargs(pipe, call_kwargs))
 
     img = result.images[0]
     fname = f"{int(time.time())}_{model_id}_{opts['seed']}.png"
@@ -810,11 +817,7 @@ def _generate_video_locked(model_id: str, opts: dict[str, Any], ref_image: Optio
     if opts["neg"]:
         call_kwargs["negative_prompt"] = opts["neg"]
 
-    try:
-        result = pipe(**call_kwargs)
-    except TypeError:
-        call_kwargs.pop("negative_prompt", None)
-        result = pipe(**call_kwargs)
+    result = pipe(**_filter_pipe_kwargs(pipe, call_kwargs))
 
     frames = result.frames[0]
     mp4_bytes = _encode_mp4_h264(frames, int(cfg.get("fps", 16)))
