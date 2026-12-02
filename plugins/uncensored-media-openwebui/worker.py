@@ -502,6 +502,43 @@ def _evict_lru_to_ram(needed_gb: float) -> None:
             torch.cuda.empty_cache()
 
 
+def _free_disk_gb(path: str = "/root/.cache/huggingface") -> float:
+    import shutil as _shutil
+
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return _shutil.disk_usage(p).free / (1024**3)
+
+
+def _ensure_disk_space(min_free_gb: float, keep_repos: set[str], emit: Optional[Callable[[str], None]] = None) -> None:
+    if _free_disk_gb() >= min_free_gb:
+        return
+    try:
+        from huggingface_hub import scan_cache_dir
+
+        info = scan_cache_dir()
+        evictable = sorted(
+            [r for r in info.repos if r.repo_id not in keep_repos],
+            key=lambda r: r.last_accessed,
+        )
+        for repo in evictable:
+            if _free_disk_gb() >= min_free_gb:
+                break
+            revs = [rev.commit_hash for rev in repo.revisions]
+            if revs:
+                if emit:
+                    emit(f"🧹 磁盘空间不足，自动清理未用缓存 `{repo.repo_id}` ({repo.size_on_disk / 1024**3:.1f} GB)...")
+                info.delete_revisions(*revs).execute()
+        for inc in Path("/root/.cache/huggingface/hub").rglob("*.incomplete"):
+            try:
+                inc.unlink()
+            except OSError:
+                pass
+    except Exception as exc:
+        print(f"[media-gateway] Disk cleanup warning: {exc}", flush=True)
+
+
 def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -> Any:
     def _say(msg: str) -> None:
         print(f"[media-gateway] {msg}", flush=True)
@@ -537,8 +574,16 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
         return pipe
 
     repo = cfg["repo"]
+    keep_repos = {repo}
+    if cfg.get("lora_repo"):
+        keep_repos.add(cfg["lora_repo"])
+    for m in list(_gpu_pool.keys()) + list(_ram_pool.keys()):
+        if m in MODELS:
+            keep_repos.add(MODELS[m]["repo"])
+    _ensure_disk_space(max(45.0, needed * 1.4), keep_repos, emit=emit)
+
     dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
-    _say(f"📦 正在下载/加载 `{model_id}` ({repo})，首次拉取大模型可能需要 1–3 分钟...")
+    _say(f"📦 正在下载/加载 `{model_id}` ({repo})，当前磁盘剩余 {_free_disk_gb():.1f} GB...")
 
     if cfg.get("loader") == "minimax_h3":
         from diffusers.modular_pipelines import ModularPipeline
@@ -551,6 +596,12 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
         if HF_TOKEN:
             load_comp_kwargs["token"] = HF_TOKEN
         pipe.load_components(**load_comp_kwargs)
+        if getattr(pipe, "text_encoder", None) is None or (
+            getattr(pipe, "transformer", None) is None and getattr(pipe, "transformer_ref", None) is None
+        ):
+            raise RuntimeError(
+                f"MiniMax-H3 组件加载不完整（剩余磁盘 {_free_disk_gb():.1f} GB），请清理缓存后重试"
+            )
     else:
         from diffusers import DiffusionPipeline
 
