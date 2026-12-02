@@ -1,0 +1,116 @@
+api = 1
+id = "swarmui-studio"
+version = "0.1.0"
+needs = ["hf_token"]
+
+[name]
+en = "SwarmUI Studio (Qwen-Image-2.1 + MiniMax H3 + LoRAs)"
+zh-CN = "SwarmUI 专业工作台 · Qwen-Image-2.1 + MiniMax H3 + 未审查 LoRA"
+zh-TW = "SwarmUI 專業工作台 · Qwen-Image-2.1 + MiniMax H3 + 未審查 LoRA"
+ja = "SwarmUI スタジオ (Qwen-Image-2.1 + MiniMax H3 + LoRA)"
+ko = "SwarmUI 스튜디오 (Qwen-Image-2.1 + MiniMax H3 + LoRA)"
+
+[description]
+en = "Mature form-based AI image & video workbench powered by ComfyUI engine. Preloaded with Qwen-Image-2.1 BF16, MiniMax H3, clickable uncensored LoRA cards, gallery history, and built-in Comfy workflow tab."
+zh-CN = "成熟表单式离线生图/生视频创作工作台（底层驱动 ComfyUI 引擎，无需手连节点）。内置 Qwen-Image-2.1 BF16、MiniMax H3 与多款热门未审查 LoRA 卡片点选、滑块调权、图库历史，并可随时一键切入 ComfyUI 工作流页。"
+zh-TW = "成熟表單式離線生圖/生影片創作工作台（底層驅動 ComfyUI 引擎，無需手連節點）。內建 Qwen-Image-2.1 BF16、MiniMax H3 與多款熱門未審查 LoRA 卡片點選、滑桿調權、圖庫歷史，並可隨時一鍵切入 ComfyUI 工作流頁。"
+
+[provision]
+accelerator = "G4"
+min_vram_mib = 0
+high_mem = false
+
+[[inputs]]
+id = "preset"
+type = "select"
+options = [
+  "qwen21_h3 (全套：Qwen-Image-2.1 BF16 + MiniMax H3 + 未审查 LoRA)",
+  "qwen21_only (仅生图：Qwen-Image-2.1 BF16 + 热门未审查 LoRA)",
+  "h3_only (仅生视频：MiniMax H3 + HMNSFW LoRA)",
+  "none (纯净 SwarmUI + ComfyUI，自行在界面下载模型)",
+]
+default = "qwen21_h3 (全套：Qwen-Image-2.1 BF16 + MiniMax H3 + 未审查 LoRA)"
+[inputs.label]
+en = "Preloaded model pack"
+zh-CN = "内置模型与 LoRA 套装"
+zh-TW = "內建模型與 LoRA 套裝"
+[inputs.help]
+en = "qwen21_h3 preloads Qwen-Image-2.1 BF16, MiniMax H3, and 3 popular uncensored LoRAs into SwarmUI/ComfyUI shared model folders (recommended on G4 96GB)."
+zh-CN = "推荐 G4 96GB 选 qwen21_h3：自动拉取 Qwen-Image-2.1 BF16、MiniMax H3 及 3 款热门未审查 LoRA（chatrlabs Omni、f23gg NSFW、Sentinel7 HMNSFW），同时支持在 SwarmUI 与 ComfyUI 页直接点选。"
+zh-TW = "推薦 G4 96GB 選 qwen21_h3：自動拉取 Qwen-Image-2.1 BF16、MiniMax H3 及 3 款熱門未審查 LoRA，同時支援在 SwarmUI 與 ComfyUI 頁直接點選。"
+
+[[inputs]]
+id = "port"
+type = "number"
+default = 7801
+min = 1024
+max = 65535
+[inputs.label]
+en = "SwarmUI port on the VM"
+zh-CN = "VM 上的 SwarmUI 端口"
+zh-TW = "VM 上的 SwarmUI 連接埠"
+
+[[inputs]]
+id = "background_model_sync"
+type = "bool"
+default = true
+[inputs.label]
+en = "Open SwarmUI immediately while syncing large models in background"
+zh-CN = "先启动 SwarmUI 工作台，后台高速同步大模型权重"
+zh-TW = "先啟動 SwarmUI 工作台，後台高速同步大模型權重"
+[inputs.help]
+en = "Downloads small LoRAs first and opens SwarmUI right away, then syncs BF16 base weights in the background and auto-refreshes SwarmUI model lists."
+zh-CN = "开启后先拉完 LoRA 并立即开放 SwarmUI 界面，后台用高速传输同步 BF16 底座模型，下完自动刷新模型列表。"
+zh-TW = "開啟後先拉完 LoRA 並立即開放 SwarmUI 介面，後台同步 BF16 底座模型，下載完成自動刷新模型列表。"
+
+[[inputs]]
+id = "extra_loras"
+type = "text"
+default = ""
+[inputs.label]
+en = "Extra Hugging Face LoRAs (optional, comma-separated)"
+zh-CN = "额外预下载 Hugging Face LoRA（可选，逗号分隔）"
+zh-TW = "額外預下載 Hugging Face LoRA（可選，逗號分隔）"
+[inputs.help]
+en = "Comma-separated HF URLs or owner/repo:file.safetensors. Saved directly into SwarmUI Models/Lora so they show up as clickable cards."
+zh-CN = "支持粘贴单个或多个 HF 链接或 owner/repo:file.safetensors（英文逗号分隔），直接下载到 SwarmUI Models/Lora，打开即可卡片点选。"
+zh-TW = "支援貼上單個或多個 HF 連結或 owner/repo:file.safetensors（英文逗號分隔），直接下載到 SwarmUI Models/Lora。"
+
+[run]
+script = "worker.py"
+
+[[stages]]
+id = "install"
+[stages.label]
+en = "Install .NET 8, ComfyUI & SwarmUI"
+zh-CN = "安装 .NET 8、ComfyUI 引擎与 SwarmUI 工作台"
+zh-TW = "安裝 .NET 8、ComfyUI 引擎與 SwarmUI 工作台"
+
+[[stages]]
+id = "configure"
+[stages.label]
+en = "Configure shared models, workflows & ComfyUI backend"
+zh-CN = "配置共享模型目录、工作流与 ComfyUI 后端"
+zh-TW = "設定共享模型目錄、工作流與 ComfyUI 後端"
+
+[[stages]]
+id = "server"
+[stages.label]
+en = "Start ComfyUI engine & SwarmUI workbench"
+zh-CN = "启动 ComfyUI 引擎与 SwarmUI 工作台"
+zh-TW = "啟動 ComfyUI 引擎與 SwarmUI 工作台"
+
+[[stages]]
+id = "models"
+[stages.label]
+en = "Sync Qwen-Image-2.1, MiniMax H3 & LoRAs"
+zh-CN = "同步 Qwen-Image-2.1、MiniMax H3 与未审查 LoRA"
+zh-TW = "同步 Qwen-Image-2.1、MiniMax H3 與未審查 LoRA"
+
+[[endpoints]]
+id = "webui"
+port_input = "port"
+[endpoints.label]
+en = "SwarmUI Studio Workbench"
+zh-CN = "SwarmUI 创作工作台"
+zh-TW = "SwarmUI 創作工作台"

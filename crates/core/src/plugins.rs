@@ -740,6 +740,10 @@ pub struct PluginPreview {
 pub fn bundled() -> Vec<(&'static str, &'static [u8])> {
     vec![
         (
+            include_str!("../../../plugins/swarmui-studio/plugin.toml"),
+            include_bytes!("../../../plugins/swarmui-studio/worker.py"),
+        ),
+        (
             include_str!("../../../plugins/uncensored-media-openwebui/plugin.toml"),
             include_bytes!("../../../plugins/uncensored-media-openwebui/worker.py"),
         ),
@@ -1338,7 +1342,15 @@ script = "main.py"
         assert_eq!(media.manifest.endpoints.len(), 1);
         assert_eq!(media.manifest.endpoints[0].id, "webui");
         assert!(!media.script.is_empty());
-        assert_eq!(store.list()[0].manifest.id, "uncensored-media-openwebui");
+
+        let swarm = store
+            .get("swarmui-studio")
+            .expect("swarmui-studio bundled");
+        assert_eq!(swarm.source, PluginSource::Bundled);
+        assert_eq!(swarm.manifest.endpoints.len(), 1);
+        assert_eq!(swarm.manifest.endpoints[0].id, "webui");
+        assert!(!swarm.script.is_empty());
+        assert_eq!(store.list()[0].manifest.id, "swarmui-studio");
     }
 
     #[test]
