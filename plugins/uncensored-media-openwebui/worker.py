@@ -1193,7 +1193,34 @@ async def images_generations(request: Request):
 '''
 
 
+def _kill_matching_procs(needle: str) -> None:
+    my_pid = os.getpid()
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True)
+    except Exception:
+        return
+    killed = False
+    for line in out.splitlines():
+        if needle in line:
+            parts = line.strip().split(None, 1)
+            if not parts:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            if pid != my_pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    killed = True
+                except OSError:
+                    pass
+    if killed:
+        time.sleep(2.0)
+
+
 def start_gateway() -> subprocess.Popen:
+    _kill_matching_procs("uvicorn media_server:app")
     server_py = MEDIA_ROOT / "media_server.py"
     server_py.write_text(MEDIA_SERVER_CODE, encoding="utf-8")
     env = os.environ.copy()
@@ -1248,6 +1275,7 @@ def wait_http(url: str, timeout_s: float, proc: subprocess.Popen, label: str) ->
 
 
 def start_openwebui(api_key: str, email: str, password: str) -> subprocess.Popen:
+    _kill_matching_procs("open-webui serve")
     data_dir = OW_ROOT / "data-media"
     data_dir.mkdir(parents=True, exist_ok=True)
     # Remove stale DB if password was freshly auto-generated so WEBUI_ADMIN_* always takes effect.
