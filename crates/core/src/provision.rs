@@ -111,9 +111,13 @@ impl ProvisionSpec {
         Ok(())
     }
 
-    /// `max_attempts` clamped to `1..=MAX_ATTEMPTS_CAP`.
+    /// `max_attempts` clamped to `1..=MAX_ATTEMPTS_CAP`, or `0` for unlimited retries.
     pub fn attempts(&self) -> u32 {
-        self.max_attempts.clamp(1, MAX_ATTEMPTS_CAP)
+        if self.max_attempts == 0 {
+            0
+        } else {
+            self.max_attempts.clamp(1, MAX_ATTEMPTS_CAP)
+        }
     }
 
     fn min_vram(&self) -> Option<u32> {
@@ -423,7 +427,11 @@ fn run(
         Ok(())
     };
 
-    for attempt in 1..=max {
+    let unlimited = max == 0;
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let is_last = !unlimited && attempt >= max;
         cancel.check()?;
         events(ProvisionEvent::Allocating {
             attempt,
@@ -446,7 +454,7 @@ fn run(
             } else {
                 cleanup_failed_create(ops, name, &before, events)?;
             }
-            if aborts_immediately(e.kind) || attempt == max {
+            if aborts_immediately(e.kind) || is_last {
                 return Err(e);
             }
             if cancel.is_cancelled() {
@@ -472,7 +480,7 @@ fn run(
                 });
                 events(ProvisionEvent::Releasing { attempt });
                 release(ops, name)?;
-                if attempt == max {
+                if is_last {
                     return Err(e);
                 }
                 wait_to_retry(attempt)?;
@@ -500,10 +508,10 @@ fn run(
                 vram_mib: hardware.vram_mib,
                 min_vram_mib: min,
             });
-            let keep = attempt == max && spec.on_exhausted == OnExhausted::KeepLast;
+            let keep = is_last && spec.on_exhausted == OnExhausted::KeepLast;
             if !keep {
                 give_back(attempt)?;
-                if attempt == max {
+                if is_last {
                     return Err(Error::new(ErrorKind::ProvisionExhausted)
                         .with("attempts", max)
                         .with("gpu", hardware.gpu.clone().unwrap_or_default())
@@ -555,7 +563,6 @@ fn run(
             started_at,
         });
     }
-    unreachable!("the loop returns on its last attempt")
 }
 
 #[cfg(test)]

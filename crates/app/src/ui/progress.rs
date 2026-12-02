@@ -27,6 +27,7 @@ pub const PROGRESS_SELECTOR: &str = "provision-progress";
 /// The headline: attempt n of N (or "Starting…").
 pub fn headline(progress: &ProvisionProgress, cx: &App) -> SharedString {
     match progress.attempt() {
+        Some((attempt, 0)) => SharedString::from(format!("第 {attempt} 次尝试（持续重试直到成功）")),
         Some((attempt, of)) => tr_args(
             cx,
             keys::PROV_ATTEMPT,
@@ -42,6 +43,17 @@ pub fn sentence(event: &ProvisionEvent, done: bool, cx: &App) -> Option<(SharedS
         format::hardware(cx, gpu.as_deref(), *vram).unwrap_or_else(|| tr(cx, keys::PROV_NO_GPU))
     };
     Some(match event {
+        ProvisionEvent::Allocating {
+            attempt,
+            max_attempts: 0,
+        } => (
+            SharedString::from(if done {
+                format!("已向 Colab 申请运行时（第 {attempt} 次）")
+            } else {
+                format!("正在向 Colab 申请运行时（第 {attempt} 次，持续重试直到成功）...")
+            }),
+            Tone::Busy,
+        ),
         ProvisionEvent::Allocating {
             attempt,
             max_attempts,

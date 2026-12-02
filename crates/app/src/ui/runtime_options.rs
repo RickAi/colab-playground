@@ -245,16 +245,38 @@ impl Controls<'_> {
         value: u32,
         set: impl Fn(u32, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        div()
-            .w(self.cx.theme().menu_width())
+        let unlimited = value == 0;
+        let set = Rc::new(set);
+        let toggle_set = set.clone();
+        let switch = Switch::new(self.id("attempts-unlimited"), unlimited)
+            .name("持续重试")
+            .on_change(move |on, window, cx| {
+                toggle_set(if on { 0 } else { 3 }, window, cx);
+            });
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_3()
             .child(
-                NumberInput::new(self.id("attempts"), f64::from(value))
-                    .range(1.0, f64::from(MAX_ATTEMPTS_CAP))
-                    .precision(0)
-                    .step(1.0)
-                    .on_change(move |v, window, cx| set(v.round() as u32, window, cx)),
-            )
-            .into_any_element()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(switch)
+                    .child(Caption::new("一直重试直到成功")),
+            );
+        if !unlimited {
+            row = row.child(
+                div().w(self.cx.theme().menu_width()).child(
+                    NumberInput::new(self.id("attempts"), f64::from(value))
+                        .range(1.0, f64::from(MAX_ATTEMPTS_CAP))
+                        .precision(0)
+                        .step(1.0)
+                        .on_change(move |v, window, cx| set(v.round() as u32, window, cx)),
+                ),
+            );
+        }
+        row.into_any_element()
     }
 
     pub fn on_exhausted(

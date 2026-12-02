@@ -667,7 +667,11 @@ impl AppState {
                 .plugin(&plugin)
                 .map(|info| self.plugin_name(info))
                 .unwrap_or(plugin);
-            self.toast_done(tr_args(cx, keys::RUN_READY_TOAST, &[("name", &name)]), cx);
+            let msg = tr_args(cx, keys::RUN_READY_TOAST, &[("name", &name)]);
+            if !reattached {
+                crate::platform::notify_ready("Colab Playground", msg.as_ref());
+            }
+            self.toast_done(msg, cx);
             if !reattached {
                 self.count_ready(cx);
             }

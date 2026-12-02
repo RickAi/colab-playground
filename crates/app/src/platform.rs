@@ -280,6 +280,30 @@ pub fn font_fallbacks(language: Language, installed: &[String]) -> Option<FontFa
     Some(FontFallbacks::from_fonts(chosen))
 }
 
+/// Sends a system notification with sound (used when a GPU runtime or plugin becomes ready,
+/// especially helpful while retrying in the background).
+pub fn notify_ready(title: &str, body: &str) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\" sound name \"Glass\"",
+            esc(body),
+            esc(title),
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        let _ = (title, body);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ely_gpui_component::theme::Platform;

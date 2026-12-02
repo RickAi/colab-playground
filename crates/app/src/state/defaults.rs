@@ -22,7 +22,9 @@ pub fn sanitize(mut defaults: Defaults) -> Defaults {
     defaults.retry_delay = positive(defaults.retry_delay);
     defaults.usage_poll_active = positive(defaults.usage_poll_active);
     defaults.usage_poll_idle = positive(defaults.usage_poll_idle);
-    defaults.max_attempts = defaults.max_attempts.clamp(1, MAX_ATTEMPTS_CAP);
+    if defaults.max_attempts != 0 {
+        defaults.max_attempts = defaults.max_attempts.clamp(1, MAX_ATTEMPTS_CAP);
+    }
     defaults.max_concurrent_sessions = defaults.max_concurrent_sessions.max(1);
     defaults.max_spend_cu = defaults.max_spend_cu.map(|cu| cu.max(0.0));
     defaults.min_balance_cu = defaults.min_balance_cu.map(|cu| cu.max(0.0));
