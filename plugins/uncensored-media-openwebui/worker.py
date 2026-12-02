@@ -314,8 +314,8 @@ LORA_DIR.mkdir(parents=True, exist_ok=True)
 
 AR_IMAGE = {
     "1:1": (1024, 1024),
-    "3:4": (928, 1232),
-    "4:3": (1232, 928),
+    "3:4": (928, 1216),
+    "4:3": (1216, 928),
     "9:16": (832, 1472),
     "16:9": (1472, 832),
 }
@@ -374,10 +374,10 @@ MODELS: dict[str, dict[str, Any]] = {
         "kind": "ti2v",
         "steps": 30,
         "guidance": 0.0,
-        "frames": 61,
+        "frames": 124,
         "fps": 24,
         "est_gb": 72.0,
-        "desc": "MiniMax H3 + HMNSFW-Extreme-Realism LoRA（文生/图生视频，支持 --last）[G4 96GB]",
+        "desc": "MiniMax H3 + HMNSFW-Extreme-Realism LoRA（5-15秒文生/图生视频，支持 --last）[G4 96GB]",
     },
     "z-image-turbo": {
         "repo": "Tongyi-MAI/Z-Image-Turbo",
@@ -602,6 +602,8 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
     for m in list(_gpu_pool.keys()) + list(_ram_pool.keys()):
         if m in MODELS:
             keep_repos.add(MODELS[m]["repo"])
+            if MODELS[m].get("lora_repo"):
+                keep_repos.add(MODELS[m]["lora_repo"])
     _ensure_disk_space(max(45.0, needed * 1.4), keep_repos, emit=emit)
 
     dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
@@ -783,7 +785,7 @@ def _parse_directives(raw_prompt: str, cfg: dict[str, Any]) -> dict[str, Any]:
             elif flag == "guidance":
                 guidance = max(0.0, min(15.0, float(val)))
             elif flag == "frames":
-                frames = max(17, min(97, int(val)))
+                frames = max(17, min(360, int(val)))
             elif flag == "seed":
                 seed = int(val)
             elif flag == "lora_scale":
@@ -943,7 +945,7 @@ def _generate_image_locked(
 
     result = pipe(**_filter_pipe_kwargs(pipe, call_kwargs))
 
-    img = result.images[0]
+    img = result.images[0].convert("RGB")
     fname = f"{int(time.time())}_{model_id}_{opts['seed']}.png"
     img.save(OUT_DIR / fname)
     _last_image = img
@@ -976,15 +978,19 @@ def _encode_animated_webp(frames: Any, fps: int) -> bytes:
                 else:
                     arr = arr.clip(0, 255).astype(np.uint8)
             pil_frames.append(Image.fromarray(arr).convert("RGB"))
+    # Keep inline animated WebP compact & smooth for long 24fps videos (full fps is preserved in MP4)
+    stride = 2 if len(pil_frames) > 70 else 1
+    preview_frames = pil_frames[::stride]
+    effective_fps = max(1.0, fps / stride)
     buf = io.BytesIO()
-    pil_frames[0].save(
+    preview_frames[0].save(
         buf,
         format="WEBP",
         save_all=True,
-        append_images=pil_frames[1:],
-        duration=max(30, int(round(1000.0 / max(1, fps)))),
+        append_images=preview_frames[1:],
+        duration=max(30, int(round(1000.0 / effective_fps))),
         loop=0,
-        quality=82,
+        quality=80,
         method=4,
     )
     return buf.getvalue()
@@ -1012,6 +1018,10 @@ def _generate_video_locked(
         emit(f"🎬 开始生视频 `{model_id}`（{w}x{h}, {frames_n} 帧, {steps} 步, LoRA={lora_label}）...")
 
     if cfg.get("loader") == "minimax_h3":
+        w = max(256, (w // 32) * 32)
+        h = max(256, (h // 32) * 32)
+        # MiniMax-H3 requires 17*n + 5 frames in [120, 360] (5-15s @ 24fps)
+        frames_n = max(124, min(345, frames_n))
         call_kwargs: dict[str, Any] = {
             "prompt": opts["prompt"],
             "num_inference_steps": steps,
@@ -1021,7 +1031,7 @@ def _generate_video_locked(
             "output": "videos",
         }
         if ref_image is not None:
-            call_kwargs["image"] = ref_image.resize((w, h))
+            call_kwargs["image"] = ref_image.convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
         else:
             call_kwargs["width"] = w
             call_kwargs["height"] = h
@@ -1036,7 +1046,7 @@ def _generate_video_locked(
             "generator": generator,
         }
         if ref_image is not None and kind in ("i2v", "ti2v"):
-            call_kwargs["image"] = ref_image.resize((w, h))
+            call_kwargs["image"] = ref_image.convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
         else:
             call_kwargs["width"] = w
             call_kwargs["height"] = h
