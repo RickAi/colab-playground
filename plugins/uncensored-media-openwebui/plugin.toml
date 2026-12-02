@@ -1,6 +1,6 @@
 api = 1
 id = "uncensored-media-openwebui"
-version = "0.2.0"
+version = "0.3.0"
 needs = ["hf_token"]
 
 [name]
@@ -11,9 +11,9 @@ ja = "対話型 画像・LoRA・動画スタジオ (Open WebUI)"
 ko = "대화형 이미지·LoRA·비디오 스튜디오 (Open WebUI)"
 
 [description]
-en = "All-in-one conversational Image + LoRA + Video Studio inside Open WebUI (no ComfyUI). Supports G4 96GB multi-model GPU resident pool (zero-wait switching), custom Hugging Face LoRA hot-swapping (--lora / --lora-scale), --last frame chaining, and one-shot studio-t2i-to-video pipeline."
-zh-CN = "G4 96GB 多模型常驻显存池 + 动态 LoRA + 一键生图转视频合集（纯 Open WebUI 对话，无需 ComfyUI）：支持同时常驻生图与生视频模型零等待切换、启动预下载/聊天热切换 LoRA（--lora）、--last 自动接上一张图生视频，以及一条龙 studio-t2i-to-video 模型。"
-zh-TW = "G4 96GB 多模型常駐顯存池 + 動態 LoRA + 一鍵生圖轉影片合集（純 Open WebUI 對話，無需 ComfyUI），支援零等待切換、聊天熱切換 LoRA 與 --last 首幀串聯。"
+en = "All-in-one conversational Image + LoRA + Video Studio inside Open WebUI (no ComfyUI). Includes Qwen-Image-2.1 + NSFW LoRAs, MiniMax H3 + HMNSFW-Extreme-Realism LoRA, studio-qwen-h3 one-shot chaining, Wan2.2 5B/14B, Z-Image-Turbo, SDXL NSFW, G4 96GB multi-model GPU resident pool, and real-time progress streaming."
+zh-CN = "G4 96GB 多模型常驻 + 动态 LoRA + MiniMax H3 终极合集（纯 Open WebUI 对话，无需 ComfyUI）：内置 Qwen-Image-2.1 + 未审查 NSFW LoRA、MiniMax H3 + HMNSFW-Extreme-Realism LoRA、一键串联 studio-qwen-h3、Wan2.2 5B/14B、Z-Image-Turbo、SDXL 未审查，支持 --last 首帧串联与实时流式进度播报。"
+zh-TW = "G4 96GB 多模型常駐 + 動態 LoRA + MiniMax H3 終極合集（純 Open WebUI 對話，無需 ComfyUI），支援一鍵串聯 studio-qwen-h3 與即時流式進度播報。"
 
 [provision]
 accelerator = "G4"
@@ -25,12 +25,13 @@ id = "preload_bundle"
 type = "select"
 options = [
   "none (按需首次对话加载，启动最快)",
+  "g4-qwen-h3 (G4 终极未审查：Qwen-Image-2.1 + LoRA + MiniMax H3 + HMNSFW LoRA)",
   "g4-gold (G4 黄金常驻：Qwen-Image-2.1 未审查 + Wan2.2-TI2V-5B)",
   "g4-fast (G4 极速常驻：Z-Image-Turbo + Wan2.2-TI2V-5B)",
   "g4-triple (G4 三模型常驻：Qwen-Image-2.1 + SDXL 未审查 + Wan2.2-TI2V-5B)",
   "g4-14b (G4 旗舰：Qwen-Image-2.1 + Wan2.2-I2V-A14B)",
 ]
-default = "none (按需首次对话加载，启动最快)"
+default = "g4-qwen-h3 (G4 终极未审查：Qwen-Image-2.1 + LoRA + MiniMax H3 + HMNSFW LoRA)"
 [inputs.label]
 en = "Startup multi-model preload bundle"
 zh-CN = "启动预加载组合（G4 多模型常驻）"

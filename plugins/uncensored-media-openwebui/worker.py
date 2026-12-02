@@ -54,6 +54,7 @@ OW_HOST = "127.0.0.1"
 
 BUNDLE_MODELS: dict[str, list[str]] = {
     "none": [],
+    "g4-qwen-h3": ["qwen-image-2.1-uncensored", "minimax-h3-uncensored"],
     "g4-gold": ["qwen-image-2.1-uncensored", "wan2.2-ti2v-5b"],
     "g4-fast": ["z-image-turbo", "wan2.2-ti2v-5b"],
     "g4-triple": ["qwen-image-2.1-uncensored", "sdxl-nsfw-uncensored", "wan2.2-ti2v-5b"],
@@ -157,17 +158,30 @@ def ensure_media_packages() -> None:
     MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
     MEDIA_OUT.mkdir(parents=True, exist_ok=True)
     LORA_DIR.mkdir(parents=True, exist_ok=True)
-    ok_file = MEDIA_ROOT / "deps.ok"
+    ok_file = MEDIA_ROOT / "deps-v3.ok"
     if ok_file.is_file():
         log_step("Reusing installed diffusers & gateway dependencies.")
         return
+
+    # Fix Colab's preinstalled torchao 0.10.0 which breaks peft/diffusers load_lora_weights
+    # ("Found version 0.10.0, but only versions above 0.16.0 are supported").
+    uv = shutil.which("uv")
+    log_step("Upgrading/cleaning incompatible preinstalled torchao for LoRA loading...")
+    if uv:
+        r = subprocess.run([uv, "pip", "install", "--system", "-q", "-U", "torchao>=0.16.0"], check=False)
+        if r.returncode != 0:
+            subprocess.run([uv, "pip", "uninstall", "--system", "-q", "torchao"], check=False)
+    else:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "torchao>=0.16.0"], check=False)
+        if r.returncode != 0:
+            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"], check=False)
 
     pkgs = [
         "git+https://github.com/huggingface/diffusers.git",
         "transformers>=4.49.0",
         "accelerate>=1.2.0",
         "safetensors",
-        "peft",
+        "peft>=0.15.0",
         "sentencepiece",
         "protobuf",
         "ftfy",
@@ -180,7 +194,6 @@ def ensure_media_packages() -> None:
         "huggingface_hub",
         "hf_transfer",
     ]
-    uv = shutil.which("uv")
     log_step("Installing latest diffusers (main) & FastAPI media gateway packages...")
     if uv:
         subprocess.run([uv, "pip", "install", "--system", "-q", *pkgs], check=True)
@@ -315,13 +328,21 @@ AR_VIDEO = {
 }
 
 MODELS: dict[str, dict[str, Any]] = {
+    "studio-qwen-h3": {
+        "repo": "composite",
+        "kind": "t2i2v",
+        "img_model": "qwen-image-2.1-uncensored",
+        "vid_model": "minimax-h3-uncensored",
+        "est_gb": 0.0,
+        "desc": "终极一条龙：Qwen-Image-2.1 (+LoRA) -> MiniMax H3 (+HMNSFW LoRA)",
+    },
     "studio-t2i-to-video": {
         "repo": "composite",
         "kind": "t2i2v",
         "img_model": "qwen-image-2.1-uncensored",
         "vid_model": "wan2.2-ti2v-5b",
         "est_gb": 0.0,
-        "desc": "一条龙：生图 (+LoRA) -> 自动转动态视频",
+        "desc": "一条龙：生图 (+LoRA) -> Wan2.2-TI2V-5B 动态视频",
     },
     "qwen-image-2.1-uncensored": {
         "repo": "Qwen/Qwen-Image-2.1",
@@ -331,7 +352,30 @@ MODELS: dict[str, dict[str, Any]] = {
         "steps": 28,
         "guidance": 4.0,
         "est_gb": 30.0,
-        "desc": "Qwen-Image-2.1 + 未审查 BF16 LoRA（28步高画质）",
+        "desc": "Qwen-Image-2.1 + chatrlabs 未审查 BF16 LoRA（28步高画质）",
+    },
+    "qwen-image-2.1-nsfw-lora": {
+        "repo": "Qwen/Qwen-Image-2.1",
+        "lora_repo": "f23gg/NSFW-LORA-Qwen-Image-2.1",
+        "lora_weight": "NSFW Qwen Lora.safetensors",
+        "kind": "t2i",
+        "steps": 28,
+        "guidance": 4.0,
+        "est_gb": 30.0,
+        "desc": "Qwen-Image-2.1 + f23gg 热门 NSFW LoRA（28步高画质）",
+    },
+    "minimax-h3-uncensored": {
+        "repo": "MiniMaxAI/MiniMax-H3",
+        "loader": "minimax_h3",
+        "lora_repo": "Sentinel7/h3",
+        "lora_weight": "2834417/3446189/HMNSFW-Extreme-Realism.safetensors",
+        "kind": "ti2v",
+        "steps": 30,
+        "guidance": 0.0,
+        "frames": 61,
+        "fps": 24,
+        "est_gb": 48.0,
+        "desc": "MiniMax H3 + HMNSFW-Extreme-Realism LoRA（文生/图生视频，支持 --last）[G4 96GB]",
     },
     "z-image-turbo": {
         "repo": "Tongyi-MAI/Z-Image-Turbo",
@@ -496,18 +540,34 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
     dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
     _say(f"📦 正在下载/加载 `{model_id}` ({repo})，首次拉取大模型可能需要 1–3 分钟...")
 
-    from diffusers import DiffusionPipeline
+    if cfg.get("loader") == "minimax_h3":
+        from diffusers.modular_pipelines import ModularPipeline
 
-    kwargs: dict[str, Any] = {"torch_dtype": dtype}
-    if HF_TOKEN:
-        kwargs["token"] = HF_TOKEN
-    if model_id == "sdxl-nsfw-uncensored":
-        kwargs["safety_checker"] = None
-        kwargs["requires_safety_checker"] = False
+        mp_kwargs: dict[str, Any] = {"workflow": "fl2va"}
+        if HF_TOKEN:
+            mp_kwargs["token"] = HF_TOKEN
+        pipe = ModularPipeline.from_pretrained(repo, **mp_kwargs)
+        load_comp_kwargs: dict[str, Any] = {"dtype": dtype}
+        if HF_TOKEN:
+            load_comp_kwargs["token"] = HF_TOKEN
+        pipe.load_components(**load_comp_kwargs)
+    else:
+        from diffusers import DiffusionPipeline
 
-    pipe = DiffusionPipeline.from_pretrained(repo, **kwargs)
-    if hasattr(pipe, "safety_checker"):
-        pipe.safety_checker = None
+        kwargs: dict[str, Any] = {"dtype": dtype}
+        if HF_TOKEN:
+            kwargs["token"] = HF_TOKEN
+        if model_id == "sdxl-nsfw-uncensored":
+            kwargs["safety_checker"] = None
+            kwargs["requires_safety_checker"] = False
+
+        try:
+            pipe = DiffusionPipeline.from_pretrained(repo, **kwargs)
+        except TypeError:
+            kwargs["torch_dtype"] = kwargs.pop("dtype")
+            pipe = DiffusionPipeline.from_pretrained(repo, **kwargs)
+        if hasattr(pipe, "safety_checker"):
+            pipe.safety_checker = None
 
     if cfg.get("lora_repo"):
         try:
@@ -868,38 +928,56 @@ def _generate_video_locked(
     kind = cfg["kind"]
     t0 = time.time()
     pipe = load_pipeline(model_id, emit=emit)
+    lora_label = _apply_chat_lora(pipe, model_id, opts.get("lora"), float(opts.get("lora_scale", 0.85)))
     gen_device = "cuda" if torch.cuda.is_available() else "cpu"
     generator = torch.Generator(device=gen_device).manual_seed(opts["seed"])
     w, h = AR_VIDEO.get(opts["ar"], (480, 832))
     steps = opts["steps"] if "--steps" in opts.get("_raw", "") else int(cfg.get("steps", opts["steps"]))
     guidance = float(cfg.get("guidance", opts["guidance"]))
+    frames_n = opts["frames"] if "--frames" in opts.get("_raw", "") else int(cfg.get("frames", opts["frames"]))
 
     if emit:
-        emit(f"🎬 开始生视频 `{model_id}`（{w}x{h}, {opts['frames']} 帧, {steps} 步）...")
+        emit(f"🎬 开始生视频 `{model_id}`（{w}x{h}, {frames_n} 帧, {steps} 步, LoRA={lora_label}）...")
 
-    call_kwargs: dict[str, Any] = {
-        "prompt": opts["prompt"],
-        "num_inference_steps": steps,
-        "guidance_scale": guidance,
-        "num_frames": opts["frames"],
-        "generator": generator,
-    }
-    if ref_image is not None and kind in ("i2v", "ti2v"):
-        call_kwargs["image"] = ref_image.resize((w, h))
+    if cfg.get("loader") == "minimax_h3":
+        call_kwargs: dict[str, Any] = {
+            "prompt": opts["prompt"],
+            "num_inference_steps": steps,
+            "num_frames": frames_n,
+            "generator": generator,
+            "output_type": "pil",
+            "output": "videos",
+        }
+        if ref_image is not None:
+            call_kwargs["image"] = ref_image.resize((w, h))
+        else:
+            call_kwargs["width"] = w
+            call_kwargs["height"] = h
+        videos = pipe(**call_kwargs)
+        frames = videos[0] if isinstance(videos, (list, tuple)) else videos
     else:
-        call_kwargs["width"] = w
-        call_kwargs["height"] = h
-    if opts["neg"]:
-        call_kwargs["negative_prompt"] = opts["neg"]
-    step_cb = _make_step_cb(steps, t0, emit, every=max(2, steps // 7))
-    if step_cb is not None:
-        call_kwargs["callback_on_step_end"] = step_cb
-
-    result = pipe(**_filter_pipe_kwargs(pipe, call_kwargs))
+        call_kwargs = {
+            "prompt": opts["prompt"],
+            "num_inference_steps": steps,
+            "guidance_scale": guidance,
+            "num_frames": frames_n,
+            "generator": generator,
+        }
+        if ref_image is not None and kind in ("i2v", "ti2v"):
+            call_kwargs["image"] = ref_image.resize((w, h))
+        else:
+            call_kwargs["width"] = w
+            call_kwargs["height"] = h
+        if opts["neg"]:
+            call_kwargs["negative_prompt"] = opts["neg"]
+        step_cb = _make_step_cb(steps, t0, emit, every=max(2, steps // 7))
+        if step_cb is not None:
+            call_kwargs["callback_on_step_end"] = step_cb
+        result = pipe(**_filter_pipe_kwargs(pipe, call_kwargs))
+        frames = result.frames[0]
 
     if emit:
         emit("🎞️ 推理完成，正在编码动态 WebP 预览与高清 H.264 MP4...")
-    frames = result.frames[0]
     fps = int(cfg.get("fps", 16))
     mp4_bytes = _encode_mp4_h264(frames, fps)
     fname = f"{int(time.time())}_{model_id}_{opts['seed']}.mp4"
@@ -909,7 +987,7 @@ def _generate_video_locked(
     dt = time.time() - t0
     return (
         f"![video](data:image/webp;base64,{b64})\n\n"
-        f"**生视频**: `{model_id}` | **分辨率**: `{w}x{h}` | **帧数**: `{opts['frames']}` ({fps} fps) | "
+        f"**生视频**: `{model_id}` | **LoRA**: `{lora_label}` | **分辨率**: `{w}x{h}` | **帧数**: `{frames_n}` ({fps} fps) | "
         f"**Seed**: `{opts['seed']}` | **耗时**: `{dt:.1f}s` | 原版 MP4 已保存至 `/content/media-studio/outputs/{fname}`"
     )
 
