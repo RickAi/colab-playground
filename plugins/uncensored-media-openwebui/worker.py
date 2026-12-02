@@ -482,6 +482,25 @@ def _gpu_budget_gb() -> float:
     return max(12.0, total - max(18.0, total * 0.20))
 
 
+def _enable_pipe_offload(pipe: Any, model_id: str, emit: Optional[Callable[[str], None]] = None) -> None:
+    cm = getattr(pipe, "_cpg_cm", None)
+    if cm is not None and hasattr(cm, "enable_auto_cpu_offload"):
+        cm.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="8GB")
+        msg = f"🧠 已为 `{model_id}` 启用 ModularPipeline 自动显存调度（ComponentsManager auto_cpu_offload）"
+        print(f"[media-gateway] {msg}", flush=True)
+        if emit:
+            emit(msg)
+        return
+    if hasattr(pipe, "enable_model_cpu_offload"):
+        pipe.enable_model_cpu_offload()
+        msg = f"🧠 已为 `{model_id}` 启用按阶段显存调度（model_cpu_offload）"
+        print(f"[media-gateway] {msg}", flush=True)
+        if emit:
+            emit(msg)
+        return
+    raise RuntimeError(f"Pipeline `{model_id}` ({type(pipe).__name__}) does not support CPU offload")
+
+
 def _evict_lru_to_ram(needed_gb: float) -> None:
     budget = _gpu_budget_gb()
     while _gpu_pool:
@@ -491,14 +510,18 @@ def _evict_lru_to_ram(needed_gb: float) -> None:
         old_id, old_pipe = _gpu_pool.popitem(last=False)
         print(f"[media-gateway] Moving {old_id} GPU -> RAM hot cache...", flush=True)
         try:
-            old_pipe.to("cpu")
+            cm = getattr(old_pipe, "_cpg_cm", None)
+            if cm is not None and hasattr(cm, "disable_auto_cpu_offload"):
+                cm.disable_auto_cpu_offload()
+            else:
+                old_pipe.to("cpu")
             _ram_pool[old_id] = old_pipe
             _ram_pool.move_to_end(old_id)
             while len(_ram_pool) > 2:
                 drop_id, _ = _ram_pool.popitem(last=False)
                 print(f"[media-gateway] Dropping {drop_id} from RAM cache.", flush=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[media-gateway] Evict warning for {old_id}: {exc}", flush=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -567,10 +590,7 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
             if not cfg.get("force_cpu_offload") and total_vram >= needed + 12.0:
                 pipe.to("cuda")
             else:
-                try:
-                    pipe.enable_model_cpu_offload()
-                except Exception:
-                    pipe.to("cuda")
+                _enable_pipe_offload(pipe, model_id, emit=emit)
         _gpu_pool[model_id] = pipe
         _say(f"✅ `{model_id}` 已恢复到 GPU")
         return pipe
@@ -588,9 +608,10 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
     _say(f"📦 正在下载/加载 `{model_id}` ({repo})，当前磁盘剩余 {_free_disk_gb():.1f} GB...")
 
     if cfg.get("loader") == "minimax_h3":
-        from diffusers.modular_pipelines import ModularPipeline
+        from diffusers.modular_pipelines import ComponentsManager, ModularPipeline
 
-        mp_kwargs: dict[str, Any] = {"workflow": "fl2va"}
+        cm = ComponentsManager()
+        mp_kwargs: dict[str, Any] = {"workflow": "fl2va", "components_manager": cm}
         if HF_TOKEN:
             mp_kwargs["token"] = HF_TOKEN
         pipe = ModularPipeline.from_pretrained(repo, **mp_kwargs)
@@ -598,6 +619,7 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
         if HF_TOKEN:
             load_comp_kwargs["token"] = HF_TOKEN
         pipe.load_components(**load_comp_kwargs)
+        pipe._cpg_cm = cm
         if getattr(pipe, "text_encoder", None) is None or (
             getattr(pipe, "transformer", None) is None and getattr(pipe, "transformer_ref", None) is None
         ):
@@ -639,10 +661,7 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
         if not cfg.get("force_cpu_offload") and total_vram >= needed + 12.0:
             pipe.to("cuda")
         else:
-            try:
-                pipe.enable_model_cpu_offload()
-            except Exception:
-                pipe.to("cuda")
+            _enable_pipe_offload(pipe, model_id, emit=emit)
         if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
             try:
                 pipe.vae.enable_tiling()
