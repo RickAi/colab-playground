@@ -524,8 +524,11 @@ def _sync_base_models(update_run_status: bool = False) -> None:
             wf_path = COMFY_DIR / "user" / "default" / "workflows" / "minimax_h3_t2v.json"
             if wf_path.is_file():
                 wf = json.loads(wf_path.read_text(encoding="utf-8"))
+                all_nodes = list(wf.get("nodes", []))
+                for sg in wf.get("definitions", {}).get("subgraphs", []):
+                    all_nodes.extend(sg.get("nodes", []))
                 seen: set[str] = set()
-                for node in wf.get("nodes", []):
+                for node in all_nodes:
                     for m in node.get("properties", {}).get("models", []):
                         url = m.get("url", "")
                         if not url or m.get("name") in seen:
