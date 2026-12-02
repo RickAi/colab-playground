@@ -340,6 +340,18 @@ def _configure_swarmui_and_comfy() -> None:
         encoding="utf-8",
     )
 
+    # Link SwarmUI's built-in ComfyUI custom nodes (SwarmComfyCommon / SwarmComfyExtra) into ComfyUI
+    extra_nodes_root = SWARM_DIR / "src" / "BuiltinExtensions" / "ComfyUIBackend" / "ExtraNodes"
+    comfy_custom = COMFY_DIR / "custom_nodes"
+    comfy_custom.mkdir(parents=True, exist_ok=True)
+    if extra_nodes_root.is_dir():
+        for node_dir in extra_nodes_root.iterdir():
+            if node_dir.is_dir():
+                link = comfy_custom / node_dir.name
+                if not link.exists():
+                    link.symlink_to(node_dir)
+                    log_step(f"Linked SwarmUI custom node: {node_dir.name}")
+
     # Install official MiniMax H3 ComfyUI workflow template into ComfyUI workflows dir
     wf_dir = COMFY_DIR / "user" / "default" / "workflows"
     wf_dir.mkdir(parents=True, exist_ok=True)
