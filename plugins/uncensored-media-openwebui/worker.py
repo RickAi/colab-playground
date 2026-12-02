@@ -304,6 +304,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image
 
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
 DEFAULT_AR = os.environ.get("MEDIA_DEFAULT_AR", "3:4")
 OUT_DIR = Path(os.environ.get("MEDIA_OUT_DIR", "/content/media-studio/outputs"))
@@ -367,6 +368,7 @@ MODELS: dict[str, dict[str, Any]] = {
     "minimax-h3-uncensored": {
         "repo": "MiniMaxAI/MiniMax-H3",
         "loader": "minimax_h3",
+        "force_cpu_offload": True,
         "lora_repo": "Sentinel7/h3",
         "lora_weight": "2834417/3446189/HMNSFW-Extreme-Realism.safetensors",
         "kind": "ti2v",
@@ -374,7 +376,7 @@ MODELS: dict[str, dict[str, Any]] = {
         "guidance": 0.0,
         "frames": 61,
         "fps": 24,
-        "est_gb": 48.0,
+        "est_gb": 72.0,
         "desc": "MiniMax H3 + HMNSFW-Extreme-Realism LoRA（文生/图生视频，支持 --last）[G4 96GB]",
     },
     "z-image-turbo": {
@@ -562,7 +564,7 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
         pipe = _ram_pool.pop(model_id)
         _say(f"🔄 正在从系统内存热缓存恢复 `{model_id}` 到 GPU...")
         if torch.cuda.is_available():
-            if total_vram >= needed + 12.0:
+            if not cfg.get("force_cpu_offload") and total_vram >= needed + 12.0:
                 pipe.to("cuda")
             else:
                 try:
@@ -634,7 +636,7 @@ def load_pipeline(model_id: str, emit: Optional[Callable[[str], None]] = None) -
 
     _say(f"🚀 正在将 `{model_id}` 载入 GPU（{total_vram:.0f} GB VRAM）...")
     if torch.cuda.is_available():
-        if total_vram >= needed + 12.0:
+        if not cfg.get("force_cpu_offload") and total_vram >= needed + 12.0:
             pipe.to("cuda")
         else:
             try:
