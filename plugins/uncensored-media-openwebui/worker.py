@@ -328,6 +328,15 @@ AR_VIDEO = {
     "16:9": (832, 480),
 }
 
+# MiniMax-H3 native high-res canvas (all multiples of 32; sharper than 480p Wan2.2-5B)
+AR_VIDEO_H3 = {
+    "1:1": (768, 768),
+    "3:4": (640, 864),
+    "4:3": (864, 640),
+    "9:16": (576, 1024),
+    "16:9": (1024, 576),
+}
+
 MODELS: dict[str, dict[str, Any]] = {
     "studio-qwen-h3": {
         "repo": "composite",
@@ -350,20 +359,22 @@ MODELS: dict[str, dict[str, Any]] = {
         "lora_repo": "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1",
         "lora_weight": "chatrlabs-omni-lora-v0.1-bf16.safetensors",
         "kind": "t2i",
-        "steps": 28,
-        "guidance": 4.0,
+        "steps": 40,
+        "guidance": 1.0,
+        "lora_scale": 0.85,
         "est_gb": 30.0,
-        "desc": "Qwen-Image-2.1 + chatrlabs 未审查 BF16 LoRA（28步高画质）",
+        "desc": "Qwen-Image-2.1 + chatrlabs 未审查 BF16 LoRA（官方 40 步 CFG=1.0 对齐 ComfyUI 画质）",
     },
     "qwen-image-2.1-nsfw-lora": {
         "repo": "Qwen/Qwen-Image-2.1",
         "lora_repo": "f23gg/NSFW-LORA-Qwen-Image-2.1",
         "lora_weight": "NSFW Qwen Lora.safetensors",
         "kind": "t2i",
-        "steps": 28,
-        "guidance": 4.0,
+        "steps": 40,
+        "guidance": 1.0,
+        "lora_scale": 0.85,
         "est_gb": 30.0,
-        "desc": "Qwen-Image-2.1 + f23gg 热门 NSFW LoRA（28步高画质）",
+        "desc": "Qwen-Image-2.1 + f23gg 热门 NSFW LoRA（官方 40 步 CFG=1.0 对齐 ComfyUI 画质）",
     },
     "minimax-h3-uncensored": {
         "repo": "MiniMaxAI/MiniMax-H3",
@@ -372,12 +383,13 @@ MODELS: dict[str, dict[str, Any]] = {
         "lora_repo": "Sentinel7/h3",
         "lora_weight": "2834417/3446189/HMNSFW-Extreme-Realism.safetensors",
         "kind": "ti2v",
-        "steps": 30,
+        "steps": 25,
         "guidance": 0.0,
+        "lora_scale": 0.85,
         "frames": 124,
         "fps": 24,
         "est_gb": 72.0,
-        "desc": "MiniMax H3 + HMNSFW-Extreme-Realism LoRA（5-15秒文生/图生视频，支持 --last）[G4 96GB]",
+        "desc": "MiniMax H3 + HMNSFW-Extreme-Realism LoRA（高清 5-15 秒文生/图生视频，支持 --last）[G4 96GB]",
     },
     "z-image-turbo": {
         "repo": "Tongyi-MAI/Z-Image-Turbo",
@@ -850,7 +862,7 @@ def _encode_mp4_h264(frames: Any, fps: int) -> bytes:
                     "-movflags",
                     "+faststart",
                     "-crf",
-                    "22",
+                    "18",
                     str(out_mp4),
                 ],
                 stdout=subprocess.DEVNULL,
@@ -933,12 +945,23 @@ def _generate_image_locked(
     if guidance >= 0:
         call_kwargs["guidance_scale"] = guidance
     # QwenImage*Pipeline only activates true_cfg_scale when negative_prompt is non-empty.
+    # For CFG-distilled models (guidance <= 1.0, e.g. Qwen-Image-2.1), keep true_cfg_scale=1.0 with no negative_prompt.
     if opts["neg"]:
         call_kwargs["negative_prompt"] = opts["neg"]
     elif guidance > 1.0:
         call_kwargs["negative_prompt"] = " "
-    if opts.get("lora") and opts["lora"].lower() not in ("off", "none", "clear"):
-        call_kwargs["cross_attention_kwargs"] = {"scale": float(opts.get("lora_scale", 0.85))}
+    has_active_lora = _pipe_lora.get(model_id, "none") not in ("none", "off")
+    if has_active_lora:
+        eff_scale = (
+            float(opts["lora_scale"])
+            if "--lora-scale" in opts.get("_raw", "")
+            else float(cfg.get("lora_scale", opts.get("lora_scale", 0.85)))
+        )
+        sig_params = inspect.signature(pipe.__call__).parameters
+        if "attention_kwargs" in sig_params:
+            call_kwargs["attention_kwargs"] = {"scale": eff_scale}
+        elif "cross_attention_kwargs" in sig_params:
+            call_kwargs["cross_attention_kwargs"] = {"scale": eff_scale}
     step_cb = _make_step_cb(steps, t0, emit, every=max(1, steps // 4))
     if step_cb is not None:
         call_kwargs["callback_on_step_end"] = step_cb
@@ -990,7 +1013,7 @@ def _encode_animated_webp(frames: Any, fps: int) -> bytes:
         append_images=preview_frames[1:],
         duration=max(30, int(round(1000.0 / effective_fps))),
         loop=0,
-        quality=80,
+        quality=86,
         method=4,
     )
     return buf.getvalue()
@@ -1009,10 +1032,13 @@ def _generate_video_locked(
     lora_label = _apply_chat_lora(pipe, model_id, opts.get("lora"), float(opts.get("lora_scale", 0.85)))
     gen_device = "cuda" if torch.cuda.is_available() else "cpu"
     generator = torch.Generator(device=gen_device).manual_seed(opts["seed"])
-    w, h = AR_VIDEO.get(opts["ar"], (480, 832))
+    ar_map = AR_VIDEO_H3 if cfg.get("loader") == "minimax_h3" else AR_VIDEO
+    w, h = ar_map.get(opts["ar"], (640, 864) if cfg.get("loader") == "minimax_h3" else (480, 832))
     steps = opts["steps"] if "--steps" in opts.get("_raw", "") else int(cfg.get("steps", opts["steps"]))
     guidance = float(cfg.get("guidance", opts["guidance"]))
     frames_n = opts["frames"] if "--frames" in opts.get("_raw", "") else int(cfg.get("frames", opts["frames"]))
+    if cfg.get("loader") == "minimax_h3":
+        frames_n = max(124, min(345, frames_n))
 
     if emit:
         emit(f"🎬 开始生视频 `{model_id}`（{w}x{h}, {frames_n} 帧, {steps} 步, LoRA={lora_label}）...")
@@ -1020,21 +1046,25 @@ def _generate_video_locked(
     if cfg.get("loader") == "minimax_h3":
         w = max(256, (w // 32) * 32)
         h = max(256, (h // 32) * 32)
-        # MiniMax-H3 requires 17*n + 5 frames in [120, 360] (5-15s @ 24fps)
-        frames_n = max(124, min(345, frames_n))
         call_kwargs: dict[str, Any] = {
             "prompt": opts["prompt"],
             "num_inference_steps": steps,
             "num_frames": frames_n,
             "generator": generator,
+            "width": w,
+            "height": h,
             "output_type": "pil",
             "output": "videos",
         }
+        if _pipe_lora.get(model_id, "none") not in ("none", "off"):
+            eff_scale = (
+                float(opts["lora_scale"])
+                if "--lora-scale" in opts.get("_raw", "")
+                else float(cfg.get("lora_scale", opts.get("lora_scale", 0.85)))
+            )
+            call_kwargs["attention_kwargs"] = {"scale": eff_scale}
         if ref_image is not None:
             call_kwargs["image"] = ref_image.convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
-        else:
-            call_kwargs["width"] = w
-            call_kwargs["height"] = h
         videos = pipe(**call_kwargs)
         frames = videos[0] if isinstance(videos, (list, tuple)) else videos
     else:
