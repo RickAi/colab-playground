@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import zlib
 import os
 import shutil
 import signal
@@ -56,6 +58,379 @@ BUILTIN_LORAS: dict[str, list[tuple[str, str, str]]] = {
         ),
     ],
 }
+
+
+QWEN21_WORKFLOW_JSON = r"""{
+  "last_node_id": 8,
+  "last_link_id": 9,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [
+        60,
+        80
+      ],
+      "size": [
+        340,
+        82
+      ],
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "widgets_values": [
+        "qwen_image_2.1_bf16.safetensors",
+        "default"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "LoraLoaderModelOnly",
+      "pos": [
+        440,
+        80
+      ],
+      "size": [
+        340,
+        82
+      ],
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "widgets_values": [
+        "chatrlabs-omni-lora-v0.1-bf16.safetensors",
+        0.85
+      ]
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        60,
+        220
+      ],
+      "size": [
+        340,
+        106
+      ],
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            3
+          ]
+        }
+      ],
+      "widgets_values": [
+        "qwen3vl_8b_bf16.safetensors",
+        "qwen_image",
+        "default"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        60,
+        380
+      ],
+      "size": [
+        340,
+        58
+      ],
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4,
+            8
+          ]
+        }
+      ],
+      "widgets_values": [
+        "qwen_image_2.1_vae_bf16.safetensors"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "TextEncodeQwenImage21",
+      "pos": [
+        440,
+        220
+      ],
+      "size": [
+        420,
+        240
+      ],
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ]
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [
+            7
+          ]
+        }
+      ],
+      "widgets_values": [
+        "cinematic candid portrait of a young woman in a sunlit modern studio, natural skin texture, shallow depth of field, 85mm lens",
+        "",
+        1024
+      ]
+    },
+    {
+      "id": 6,
+      "type": "KSampler",
+      "pos": [
+        920,
+        120
+      ],
+      "size": [
+        315,
+        262
+      ],
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 5
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 6
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            9
+          ]
+        }
+      ],
+      "widgets_values": [
+        42,
+        "randomize",
+        40,
+        1.0,
+        "euler",
+        "simple",
+        1.0
+      ]
+    },
+    {
+      "id": 7,
+      "type": "VAEDecode",
+      "pos": [
+        1280,
+        180
+      ],
+      "size": [
+        210,
+        46
+      ],
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 9
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            10
+          ]
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "SaveImage",
+      "pos": [
+        1530,
+        120
+      ],
+      "size": [
+        320,
+        320
+      ],
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 10
+        }
+      ],
+      "outputs": [],
+      "widgets_values": [
+        "QwenImage21"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      2,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      2,
+      0,
+      6,
+      0,
+      "MODEL"
+    ],
+    [
+      3,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      4,
+      0,
+      5,
+      1,
+      "VAE"
+    ],
+    [
+      5,
+      5,
+      0,
+      6,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      5,
+      1,
+      6,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      7,
+      5,
+      2,
+      6,
+      3,
+      "LATENT"
+    ],
+    [
+      8,
+      4,
+      0,
+      7,
+      1,
+      "VAE"
+    ],
+    [
+      9,
+      6,
+      0,
+      7,
+      0,
+      "LATENT"
+    ],
+    [
+      10,
+      7,
+      0,
+      8,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}"""
+
+QWEN_TO_H3_WORKFLOW_Z64 = (
+    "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"
+)
+
+
+def _decode_qwen_to_h3_workflow() -> str:
+    return zlib.decompress(base64.b64decode(QWEN_TO_H3_WORKFLOW_Z64)).decode("utf-8")
 
 _status_lock = threading.Lock()
 _stop_event = threading.Event()
@@ -352,17 +727,136 @@ def _configure_swarmui_and_comfy() -> None:
                     link.symlink_to(node_dir)
                     log_step(f"Linked SwarmUI custom node: {node_dir.name}")
 
-    # Install official MiniMax H3 ComfyUI workflow template into ComfyUI workflows dir
+    # Install 3 prebuilt ComfyUI workflows into ComfyUI workflows dir
     wf_dir = COMFY_DIR / "user" / "default" / "workflows"
     wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / "1-Qwen-Image-2.1.json").write_text(QWEN21_WORKFLOW_JSON, encoding="utf-8")
+    try:
+        (wf_dir / "3-Qwen-Image-to-H3-Video.json").write_text(_decode_qwen_to_h3_workflow(), encoding="utf-8")
+    except Exception as exc:
+        log_step(f"Warning: could not write 3-Qwen-Image-to-H3-Video.json: {exc}")
+
     tpl_url = "https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_minimax_h3_t2v.json"
     try:
         with urllib.request.urlopen(tpl_url, timeout=30) as resp:
             tpl_bytes = resp.read()
         (wf_dir / "minimax_h3_t2v.json").write_bytes(tpl_bytes)
-        log_step("Saved official minimax_h3_t2v.json workflow template.")
+        (wf_dir / "2-MiniMax-H3-Video.json").write_bytes(tpl_bytes)
+        log_step("Saved 3 preset ComfyUI workflows (Qwen-Image-2.1, MiniMax-H3, Qwen-Image-to-H3).")
     except Exception as exc:
         log_step(f"Warning: could not fetch minimax_h3_t2v.json template: {exc}")
+
+
+def _seed_swarmui_workflows_and_presets() -> None:
+    """Register the 3 ComfyUI workflows in SwarmUI Quick Load + 4 Generate-tab presets."""
+    import requests
+
+    try:
+        r = requests.post(f"http://127.0.0.1:{SWARM_PORT}/API/GetNewSession", json={}, timeout=10)
+        sid = r.json().get("session_id") if r.ok else None
+        if not sid:
+            return
+    except Exception as exc:
+        log_step(f"Warning: SwarmUI session init failed for preset seeding: {exc}")
+        return
+
+    wf_dir = COMFY_DIR / "user" / "default" / "workflows"
+    wf_specs = [
+        ("1-Qwen-Image-2.1", wf_dir / "1-Qwen-Image-2.1.json", "Qwen-Image-2.1 BF16 + LoRA (40 steps, CFG 1.0, native TextEncodeQwenImage21 latent)"),
+        ("2-MiniMax-H3-Video", wf_dir / "2-MiniMax-H3-Video.json", "MiniMax-H3 INT8 + 8-Step Turbo Video + Audio generation"),
+        ("3-Qwen-Image-to-H3-Video", wf_dir / "3-Qwen-Image-to-H3-Video.json", "Qwen-Image-2.1 Native Edit -> MiniMax-H3 Adaptive Image-to-Video"),
+    ]
+    for name, path, desc in wf_specs:
+        if not path.is_file():
+            continue
+        try:
+            res = requests.post(
+                f"http://127.0.0.1:{SWARM_PORT}/API/ComfySaveWorkflow",
+                json={
+                    "session_id": sid,
+                    "name": name,
+                    "workflow": path.read_text(encoding="utf-8"),
+                    "prompt": "{}",
+                    "custom_params": "{}",
+                    "param_values": "{}",
+                    "image": "",
+                    "description": desc,
+                    "enable_in_simple": False,
+                },
+                timeout=15,
+            )
+            if res.ok:
+                log_step(f"Registered SwarmUI Comfy workflow: {name}")
+        except Exception as exc:
+            log_step(f"Warning: failed registering SwarmUI workflow {name}: {exc}")
+
+    presets = [
+        (
+            "1-Qwen21-Uncensored-Omni",
+            "Qwen-Image-2.1 BF16 + chatrlabs Omni LoRA (40 steps, CFG 1.0, 928x1216)",
+            {
+                "model": "qwen_image_2.1_bf16.safetensors",
+                "steps": "40",
+                "cfgscale": "1",
+                "width": "928",
+                "height": "1216",
+                "loras": "chatrlabs-omni-lora-v0.1-bf16",
+                "loraweights": "0.85",
+                "vae": "qwen_image_2.1_vae_bf16.safetensors",
+            },
+        ),
+        (
+            "2-Qwen21-NSFW-f23gg",
+            "Qwen-Image-2.1 BF16 + f23gg NSFW LoRA (40 steps, CFG 1.0, 928x1216)",
+            {
+                "model": "qwen_image_2.1_bf16.safetensors",
+                "steps": "40",
+                "cfgscale": "1",
+                "width": "928",
+                "height": "1216",
+                "loras": "NSFW Qwen Lora",
+                "loraweights": "0.85",
+                "vae": "qwen_image_2.1_vae_bf16.safetensors",
+            },
+        ),
+        (
+            "3-MiniMax-H3-8Step-Turbo",
+            "MiniMax-H3 INT8 + 8-Step Turbo LoRA + HMNSFW Realism (Fast HD Video)",
+            {
+                "model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                "steps": "8",
+                "cfgscale": "1",
+                "width": "640",
+                "height": "864",
+                "loras": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16,HMNSFW-Extreme-Realism",
+                "loraweights": "1,0.85",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+            },
+        ),
+        (
+            "4-MiniMax-H3-Quality-HMNSFW",
+            "MiniMax-H3 INT8 + HMNSFW Extreme Realism (25 steps Quality Video)",
+            {
+                "model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                "steps": "25",
+                "cfgscale": "1",
+                "width": "640",
+                "height": "864",
+                "loras": "HMNSFW-Extreme-Realism",
+                "loraweights": "0.85",
+                "vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+            },
+        ),
+    ]
+    for title, desc, pmap in presets:
+        try:
+            requests.post(
+                f"http://127.0.0.1:{SWARM_PORT}/API/AddNewPreset",
+                json={"session_id": sid, "title": title, "description": desc, "param_map": pmap, "is_edit": False},
+                timeout=10,
+            )
+        except Exception:
+            pass
 
 
 def _hf_download_fast(repo_id: str, filename: str, revision: str, local_dir: str) -> Path:
@@ -713,6 +1207,7 @@ def main() -> None:
     if not _wait_http(f"http://127.0.0.1:{SWARM_PORT}/", timeout_s=120):
         fail("server", f"SwarmUI failed to start on port {SWARM_PORT}. Check /content/SwarmUI/swarmui-live.log")
     log_step(f"SwarmUI workbench is online on 127.0.0.1:{SWARM_PORT}.")
+    _seed_swarmui_workflows_and_presets()
 
     # Stage 4: Sync base models (sync or background)
     if BG_MODEL_SYNC:
