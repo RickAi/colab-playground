@@ -740,6 +740,10 @@ pub struct PluginPreview {
 pub fn bundled() -> Vec<(&'static str, &'static [u8])> {
     vec![
         (
+            include_str!("../../../plugins/comfyui-workflow-hub/plugin.toml"),
+            include_bytes!("../../../plugins/comfyui-workflow-hub/worker.py"),
+        ),
+        (
             include_str!("../../../plugins/swarmui-studio/plugin.toml"),
             include_bytes!("../../../plugins/swarmui-studio/worker.py"),
         ),
@@ -1350,7 +1354,15 @@ script = "main.py"
         assert_eq!(swarm.manifest.endpoints.len(), 1);
         assert_eq!(swarm.manifest.endpoints[0].id, "webui");
         assert!(!swarm.script.is_empty());
-        assert_eq!(store.list()[0].manifest.id, "swarmui-studio");
+
+        let hub = store
+            .get("comfyui-workflow-hub")
+            .expect("comfyui-workflow-hub bundled");
+        assert_eq!(hub.source, PluginSource::Bundled);
+        assert_eq!(hub.manifest.endpoints.len(), 1);
+        assert_eq!(hub.manifest.endpoints[0].id, "webui");
+        assert!(!hub.script.is_empty());
+        assert_eq!(store.list()[0].manifest.id, "comfyui-workflow-hub");
     }
 
     #[test]

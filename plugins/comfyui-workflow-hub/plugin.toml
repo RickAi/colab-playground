@@ -1,0 +1,151 @@
+api = 1
+id = "comfyui-workflow-hub"
+version = "0.1.0"
+needs = ["hf_token"]
+
+[name]
+en = "ComfyUI Workflow Hub (Multi-Select: MiniMax-H3 / Qwen-2.1 / Wan-2.2 / LTX-2 / Z-Image)"
+zh-CN = "ComfyUI 热门工作流合集 · 多选一键装（MiniMax-H3 / Qwen-2.1 / Wan2.2 / LTX-2 / Z-Image）"
+zh-TW = "ComfyUI 熱門工作流合集 · 多選一鍵裝（MiniMax-H3 / Qwen-2.1 / Wan2.2 / LTX-2 / Z-Image）"
+
+[description]
+en = "Pick any combination of trending ComfyUI workflows via checkboxes: pixelaigc MiniMax-H3 FL2V/I2V/T2V (4-step Turbo), Qwen-Image-2.1 T2I & Edit, Qwen-to-H3 I2V pipeline, Wan 2.2 14B I2V/FLF2V, LTX-2.3, and Z-Image. Automatically installs required custom nodes and deduplicates shared model downloads."
+zh-CN = "勾选复选框自由组合热门 ComfyUI 工作流：内置 pixelaigc MiniMax-H3 首尾帧/图生/文生视频（4 步 Turbo）、Qwen-Image-2.1 文生图与修图、Qwen→H3 一条龙、Wan 2.2 14B 图生视频、LTX-2.3 音视频、Z-Image 极速出图。自动安装自定义节点并对共享模型去重下载。"
+zh-TW = "勾選複選框自由組合熱門 ComfyUI 工作流：內建 pixelaigc MiniMax-H3 首尾幀/圖生/文生影片、Qwen-Image-2.1、Qwen→H3 一條龍、Wan 2.2 14B、LTX-2.3 與 Z-Image。自動安裝節點並對共享模型去重下載。"
+
+[provision]
+accelerator = "G4"
+min_vram_mib = 0
+high_mem = false
+
+[[inputs]]
+id = "wf_pixelaigc_h3"
+type = "bool"
+default = true
+[inputs.label]
+en = "[Video] MiniMax-H3 FL2V/I2V/T2V Control Panel (pixelaigc + 4-step Turbo)"
+zh-CN = "[视频] MiniMax-H3 首尾帧/图生/文生总控面板（pixelaigc + 4步 Turbo + HMNSFW LoRA）"
+[inputs.help]
+en = "Installs pixelaigc/ComfyUI-MiniMax-H3-Workflow (video_minimax_h3_t2v_0909.json), Larryvrh/ComfyUI-MiniMax-H3-Turbo node, INT8/NVFP4 H3 models, 4-step Turbo LoRA & HMNSFW LoRA."
+zh-CN = "安装 pixelaigc 仓库的 video_minimax_h3_t2v_0909.json、ComfyUI-MiniMax-H3-Turbo 节点、MiniMax-H3 全套模型、4 步 Turbo LoRA 与 HMNSFW LoRA。"
+
+[[inputs]]
+id = "wf_qwen21"
+type = "bool"
+default = true
+[inputs.label]
+en = "[Image] Qwen-Image-2.1 Native T2I & Image Edit (+ Uncensored LoRAs)"
+zh-CN = "[生图] Qwen-Image-2.1 官方文生图 & 多图编辑（含 chatrlabs / f23gg 未审查 LoRA）"
+[inputs.help]
+en = "Installs official Comfy-Org Qwen-Image-2.1 T2I & Edit workflows, BF16 weights, and popular uncensored LoRAs."
+zh-CN = "安装 Comfy-Org 官方 Qwen-Image-2.1 文生图与修图工作流、BF16 权重及热门未审查 LoRA。"
+
+[[inputs]]
+id = "wf_qwen_to_h3"
+type = "bool"
+default = true
+[inputs.label]
+en = "[Pipeline] Qwen-Image-2.1 Edit -> MiniMax-H3 Adaptive Video"
+zh-CN = "[一条龙] Qwen-Image-2.1 修图 -> MiniMax-H3 图生视频（8步 Turbo）"
+[inputs.help]
+en = "Shares Qwen-Image-2.1 & MiniMax-H3 weights with zero duplicate downloads, adding the connected Image-to-H3 workflow and 8-step Turbo LoRA."
+zh-CN = "与上方工作流共享模型零重复下载，额外装入 Qwen 修图直连 MiniMax-H3 视频工作流及 8 步 Turbo LoRA。"
+
+[[inputs]]
+id = "wf_wan22_i2v"
+type = "bool"
+default = false
+[inputs.label]
+en = "[Video] Wan 2.2 14B I2V & First-Last-Frame (Official Comfy-Org)"
+zh-CN = "[视频] Wan 2.2 14B 旗舰图生视频 / 首尾帧（Comfy-Org 官方）"
+[inputs.help]
+en = "Installs official video_wan2_2_14B_i2v.json & video_wan2_2_14B_flf2v.json and downloads their referenced models."
+zh-CN = "安装官方 Wan 2.2 14B 图生视频与首尾帧工作流，并自动拉取对应模型。"
+
+[[inputs]]
+id = "wf_ltx23"
+type = "bool"
+default = false
+[inputs.label]
+en = "[Video] LTX-2 / LTX-2.3 Audio-to-Video & IC-LoRA (Official)"
+zh-CN = "[视频] LTX-2 / LTX-2.3 音画同步与角色动作（官方工作流 + 节点）"
+[inputs.help]
+en = "Installs Lightricks/ComfyUI-LTXVideo custom node and official LTX-2/2.3 workflows + referenced models."
+zh-CN = "安装 Lightricks/ComfyUI-LTXVideo 节点与官方 LTX-2/2.3 音视频工作流及模型。"
+
+[[inputs]]
+id = "wf_zimage"
+type = "bool"
+default = false
+[inputs.label]
+en = "[Image] Z-Image Fast Generation (Official Comfy-Org)"
+zh-CN = "[生图] Z-Image 极速高画质文生图（Comfy-Org 官方）"
+[inputs.help]
+en = "Installs official image_z_image.json workflow and downloads Z-Image weights."
+zh-CN = "安装官方 image_z_image.json 工作流并下载对应权重。"
+
+[[inputs]]
+id = "port"
+type = "number"
+default = 8188
+min = 1024
+max = 65535
+[inputs.label]
+en = "ComfyUI port on the VM"
+zh-CN = "VM 上的 ComfyUI 端口"
+
+[[inputs]]
+id = "background_model_sync"
+type = "bool"
+default = true
+[inputs.label]
+en = "Open ComfyUI first and sync selected models in background"
+zh-CN = "先打开 ComfyUI 画布，后台高速同步所选模型"
+[inputs.help]
+en = "Opens ComfyUI as soon as workflows & custom nodes are ready, while downloading model weights in the background with automatic deduplication."
+zh-CN = "节点与工作流就绪后立即开放 ComfyUI，同时后台高速拉取勾选项对应的模型（自动去重，不重复下载）。"
+
+[[inputs]]
+id = "extra_loras"
+type = "text"
+default = ""
+[inputs.label]
+en = "Extra Hugging Face LoRAs (optional, comma-separated)"
+zh-CN = "额外预下载 Hugging Face LoRA（可选，逗号分隔）"
+[inputs.help]
+en = "Comma-separated HF URLs or owner/repo:file.safetensors downloaded into ComfyUI models/loras/."
+zh-CN = "支持粘贴单个或多个 HF 链接或 owner/repo:file.safetensors（英文逗号分隔），自动下载到 ComfyUI models/loras/。"
+
+[run]
+script = "worker.py"
+
+[[stages]]
+id = "install"
+[stages.label]
+en = "Install ComfyUI & selected custom nodes"
+zh-CN = "安装 ComfyUI 与所选自定义节点"
+
+[[stages]]
+id = "workflows"
+[stages.label]
+en = "Install selected workflows"
+zh-CN = "写入所选工作流 JSON"
+
+[[stages]]
+id = "server"
+[stages.label]
+en = "Start ComfyUI server"
+zh-CN = "启动 ComfyUI 画布服务"
+
+[[stages]]
+id = "models"
+[stages.label]
+en = "Sync selected models & LoRAs"
+zh-CN = "同步所选工作流模型与 LoRA"
+
+[[endpoints]]
+id = "webui"
+port_input = "port"
+[endpoints.label]
+en = "ComfyUI Workflow Hub"
+zh-CN = "ComfyUI 热门工作流画布"
