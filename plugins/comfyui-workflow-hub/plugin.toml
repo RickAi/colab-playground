@@ -106,6 +106,17 @@ en = "Opens ComfyUI as soon as workflows & custom nodes are ready, while downloa
 zh-CN = "节点与工作流就绪后立即开放 ComfyUI，同时后台高速拉取勾选项对应的模型（自动去重，不重复下载）。"
 
 [[inputs]]
+id = "cloudflare_tunnel"
+type = "bool"
+default = true
+[inputs.label]
+en = "Start backup Cloudflare HTTPS tunnel (bypass Colab SSH 403)"
+zh-CN = "自动开启 Cloudflare 备用 HTTPS 直连链接（防 SSH 403）"
+[inputs.help]
+en = "Publishes a backup trycloudflare.com HTTPS URL in the plugin Details card so you can open ComfyUI directly even if Colab's SSH port forwarding hits HTTP 403."
+zh-CN = "在插件「详情」卡片中输出备用 trycloudflare.com HTTPS 地址；即使 Colab SSH 端口转发出现 403 或一直重连，也可直接打开画布。"
+
+[[inputs]]
 id = "extra_loras"
 type = "text"
 default = ""

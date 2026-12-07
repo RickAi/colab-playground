@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -32,6 +33,7 @@ WF_ZIMAGE = E("PLUGIN_INPUT_WF_ZIMAGE", "0") == "1"
 
 COMFY_PORT = int(float(E("PLUGIN_INPUT_PORT", "8188") or 8188))
 BG_MODEL_SYNC = E("PLUGIN_INPUT_BACKGROUND_MODEL_SYNC", "1") == "1"
+CF_TUNNEL = E("PLUGIN_INPUT_CLOUDFLARE_TUNNEL", "1") == "1"
 EXTRA_LORAS = (E("PLUGIN_INPUT_EXTRA_LORAS", "") or "").strip()
 HF_TOKEN = (E("PLUGIN_HF_TOKEN", "") or "").strip()
 
@@ -445,6 +447,59 @@ def _sync_models(wf_paths: list[Path], update_run_status: bool = False) -> None:
         _sync_busy.clear()
 
 
+def _start_cloudflare_tunnel(port: int) -> str:
+    """Best-effort trycloudflare.com HTTPS tunnel so users have a direct URL even if Colab SSH returns 403."""
+    cf_bin = Path("/usr/local/bin/cloudflared")
+    if not cf_bin.is_file():
+        cf_bin = Path("/tmp/cloudflared")
+    if not cf_bin.is_file() or cf_bin.stat().st_size < 1_000_000:
+        try:
+            url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+            log_step("Downloading cloudflared for backup HTTPS tunnel ...")
+            urllib.request.urlretrieve(url, str(cf_bin))
+            cf_bin.chmod(0o755)
+        except Exception as exc:
+            log_step(f"Warning: failed to download cloudflared: {exc}")
+            return ""
+
+    _kill_matching_procs(["cloudflared tunnel"])
+    cf_log_path = Path("/tmp/comfyui-hub-cloudflared.log")
+    pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+    for attempt in range(1, 3):
+        try:
+            cf_log = open(cf_log_path, "wb")
+            cf_proc = subprocess.Popen(
+                [str(cf_bin), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                stdout=cf_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            _child_procs.append(cf_proc)
+            deadline = time.time() + 25
+            while time.time() < deadline:
+                if cf_proc.poll() is not None:
+                    break
+                try:
+                    txt = cf_log_path.read_text(encoding="utf-8", errors="ignore")
+                    m = pattern.search(txt)
+                    if m:
+                        tunnel_url = m.group(0)
+                        log_step(f"Backup Cloudflare HTTPS tunnel ready: {tunnel_url}")
+                        return tunnel_url
+                except OSError:
+                    pass
+                time.sleep(1.0)
+            try:
+                cf_proc.terminate()
+            except OSError:
+                pass
+        except Exception as exc:
+            log_step(f"Warning: cloudflared attempt {attempt} failed: {exc}")
+        time.sleep(2.0)
+    log_step("Warning: backup Cloudflare tunnel did not yield a URL; local SSH endpoint still active.")
+    return ""
+
+
 def _wait_http(url: str, timeout_s: int = 180) -> bool:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
@@ -507,6 +562,8 @@ def main() -> None:
         fail("server", f"ComfyUI failed to start on port {COMFY_PORT}. Check /content/ComfyUI/comfyui-hub.log")
     log_step(f"ComfyUI is online on 127.0.0.1:{COMFY_PORT}.")
 
+    public_url = _start_cloudflare_tunnel(COMFY_PORT) if CF_TUNNEL else ""
+
     if BG_MODEL_SYNC:
         write_status("running", "models", "Starting background model sync ...", progress=0.5)
         threading.Thread(target=_sync_models, args=(wf_paths, False), daemon=True).start()
@@ -514,11 +571,13 @@ def main() -> None:
         _sync_models(wf_paths, update_run_status=True)
 
     setup_done.set()
-    outputs = {
+    outputs: dict[str, Any] = {
         "port": COMFY_PORT,
         "workflows_installed": ", ".join(p.name for p in wf_paths) or "none",
         "model_sync": "background" if BG_MODEL_SYNC else "complete",
     }
+    if public_url:
+        outputs["public_url"] = public_url
     write_status("ready", "models", f"ComfyUI Workflow Hub ready ({len(wf_paths)} workflows)", progress=1.0, outputs=outputs)
     log_step(f"READY! Installed {len(wf_paths)} workflow(s): {[p.name for p in wf_paths]}")
 
