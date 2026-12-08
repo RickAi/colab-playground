@@ -338,7 +338,10 @@ impl RealBackend {
                 Err(e)
                     if matches!(
                         e.kind,
-                        ErrorKind::ConnectionLost | ErrorKind::ExecTimeout | ErrorKind::Parse
+                        ErrorKind::ConnectionLost
+                            | ErrorKind::ExecTimeout
+                            | ErrorKind::Timeout
+                            | ErrorKind::Parse
                     ) && transient < 5 =>
                 {
                     transient += 1;
