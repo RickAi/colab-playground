@@ -21,6 +21,9 @@ pub enum MockLoginFailure {
 pub struct MockFailures {
     /// `colab` is not installed (until `install_cli` succeeds).
     pub cli_missing: bool,
+    /// `colab` is installed at `0.8.0` (below [`crate::cli::MIN_CLI_VERSION`]) until `install_cli`
+    /// upgrades it.
+    pub cli_outdated: bool,
     pub install_fails: bool,
     /// The install succeeds but puts `colab` in a folder outside `PATH`, so it stays missing.
     pub install_off_path: bool,
@@ -104,6 +107,7 @@ impl Default for MockFailures {
     fn default() -> Self {
         MockFailures {
             cli_missing: false,
+            cli_outdated: false,
             install_fails: false,
             install_off_path: false,
             keyring_unavailable: false,

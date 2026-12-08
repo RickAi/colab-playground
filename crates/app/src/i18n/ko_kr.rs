@@ -1234,6 +1234,15 @@ pub(super) const MESSAGES: Messages = &[
         UPDATE_NOTICE_BODY,
         "앱이 새 버전을 다운로드하고, 프로젝트가 게시한 버전인지 확인한 뒤 새 버전으로 다시 시작할 수 있습니다.",
     ),
+    (ACTION_UPGRADE_CLI, "CLI 업그레이드"),
+    (
+        CLI_UPGRADE_TITLE,
+        "Colab CLI {version} 업그레이드가 필요합니다",
+    ),
+    (
+        CLI_UPGRADE_BODY,
+        "포트 포워딩에는 google-colab-cli {min} 이상이 필요합니다(이전 버전에서는 HTTP 403 오류가 발생합니다).",
+    ),
     (UPDATE_DISMISS, "다시 표시 안 함"),
     (UPDATE_BADGE, "새 버전"),
     (SETTINGS_LICENSE_TITLE, "라이선스"),

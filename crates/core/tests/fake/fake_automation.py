@@ -1,4 +1,4 @@
-"""Stand-in for google-colab-cli 0.8.0's `colab_cli.commands.automation`, for the drive wrapper.
+"""Stand-in for google-colab-cli's `colab_cli.commands.automation`, for the drive wrapper.
 
 Only `drivemount` is here, built like the real one: its hook reads `show_drive_auth_url`, `open`
 and `sys.stdin` from this module when it runs, which is what the wrapper replaces, and its runtime
@@ -6,6 +6,8 @@ gets no kernel, which the wrapper fills in. A simulated kernel stands in for `dr
 for the consent and mounts once it gets it, or ends with the error it was answered. Whether the
 user allowed access is the server knob `drive_consent`; what the kernel was answered, and which
 kernel it was (`null` for one the CLI would start), is kept with the runtime in the fake state.
+Models google-colab-cli 0.8.1 by default (reporting propagation failure and sending an empty reply);
+set `drive_legacy_no_reply` for 0.8.0's silent no-reply behavior.
 """
 
 import sys
@@ -102,6 +104,18 @@ class ColabRuntime:
         return [{"text": "Mounted at /content/drive\n"}]
 
 
+def _send_colab_reply(wsclient, deserialize_msg, msg_id):
+    reply = wsclient.session.msg(
+        "input_reply", {"value": {"type": "colab_reply", "colab_msg_id": msg_id}})
+    if "header" in deserialize_msg:
+        reply["parent_header"] = deserialize_msg["header"]
+    wsclient.stdin_channel.send(reply)
+
+
+def _report_propagation_failure(history, session_name, status, body, data=None):
+    sys.stdout.write("[colab] Error propagating: %s %s\n" % (status, body))
+
+
 def run_automation(name, op, code, allow_stdin=False, path=None, timeout=None, drive=None):
     runtime = ColabRuntime("https://proxy.invalid", "proxy-token", session_name=name, drive=drive)
 
@@ -135,13 +149,13 @@ def run_automation(name, op, code, allow_stdin=False, path=None, timeout=None, d
         sys.stdout.write("[colab] Authorizing VM...\n")
         if fc.knob("drive_consent"):
             sys.stdout.write("[colab] Credentials propagated. Resuming mount...\n")
-            reply = wsclient.session.msg(
-                "input_reply", {"value": {"type": "colab_reply", "colab_msg_id": msg_id}})
-            if "header" in deserialize_msg:
-                reply["parent_header"] = deserialize_msg["header"]
-            wsclient.stdin_channel.send(reply)
+            _send_colab_reply(wsclient, deserialize_msg, msg_id)
         else:
-            sys.stdout.write('[colab] Error propagating: 403 {"success": false}\n')
+            if fc.knob("drive_legacy_no_reply"):
+                sys.stdout.write('[colab] Error propagating: 403 {"success": false}\n')
+            else:
+                _report_propagation_failure(None, name, 403, '{"success": false}')
+                _send_colab_reply(wsclient, deserialize_msg, msg_id)
         return True
 
     runtime.colab_request_hook = drivefs_hook

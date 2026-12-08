@@ -1318,6 +1318,15 @@ pub(super) const MESSAGES: Messages = &[
         UPDATE_NOTICE_BODY,
         "アプリがダウンロードし、プロジェクトが公開したバージョンであることを確認してから、新しいバージョンで再起動できます。",
     ),
+    (ACTION_UPGRADE_CLI, "CLI をアップグレード"),
+    (
+        CLI_UPGRADE_TITLE,
+        "Colab CLI {version} のアップグレードが必要です",
+    ),
+    (
+        CLI_UPGRADE_BODY,
+        "ポートフォワーディングには google-colab-cli {min} 以降が必要です（それ以前のバージョンでは HTTP 403 で失敗します）。",
+    ),
     (UPDATE_DISMISS, "今後表示しない"),
     (UPDATE_BADGE, "新バージョン"),
     (SETTINGS_LICENSE_TITLE, "ライセンス"),

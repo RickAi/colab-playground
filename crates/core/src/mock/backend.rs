@@ -63,7 +63,14 @@ impl Backend for MockBackend {
             git: Some("/usr/bin/git".into()),
             uv: Some("/home/demo/.local/bin/uv".into()),
             python3: Some("/usr/bin/python3".into()),
-            colab_version: colab.as_ref().map(|_| "0.8.0".to_owned()),
+            colab_version: colab.as_ref().map(|_| {
+                if w.failures.cli_outdated {
+                    "0.8.0"
+                } else {
+                    "0.8.1"
+                }
+                .to_owned()
+            }),
             helper_python: colab
                 .as_ref()
                 .map(|_| "/home/demo/.local/share/uv/tools/google-colab-cli/bin/python".to_owned()),
@@ -85,10 +92,12 @@ impl Backend for MockBackend {
             format!(
                 "$ {}",
                 match method {
-                    InstallMethod::Uv => "uv tool install google-colab-cli",
+                    InstallMethod::Uv => "uv tool install --upgrade google-colab-cli",
                     InstallMethod::InstallUvThenCli =>
                         "curl -LsSf https://astral.sh/uv/install.sh | sh",
-                    InstallMethod::PipUser => "python3 -m pip install --user google-colab-cli",
+                    InstallMethod::PipUser => {
+                        "python3 -m pip install --user --upgrade google-colab-cli"
+                    }
                 }
             ),
             "Resolved 42 packages in 1.2s".into(),
@@ -123,6 +132,7 @@ impl Backend for MockBackend {
         let mut w = self.w();
         w.cli_installed = true;
         w.failures.cli_missing = false;
+        w.failures.cli_outdated = false;
         Ok(())
     }
 

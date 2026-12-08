@@ -12,12 +12,15 @@ The CLI runs `drive.mount` in a kernel it starts for the call and leaves running
 disconnects, one more on the runtime with every call. Here it runs in the kernel `colab exec`
 recorded for the session.
 
-The CLI answers the kernel's request for the consent only when handing it over worked. Left
-unanswered, the kernel waits two minutes and then mounts Drive without it, and every `colab exec`
-on the runtime waits behind it. Here the kernel gets an error whenever the CLI leaves it
-unanswered or the user cancels, so `drive.mount` ends at once. A line says when the kernel asks,
-since the CLI hands the consent over at once when Colab has it already, and another when the CLI
-did answer: Colab has the consent from then on, whatever becomes of the mount.
+The CLI in 0.8.0 answered the kernel's request for the consent only when handing it over worked;
+since 0.8.1 it reports propagation failure via `_report_propagation_failure` and still sends an
+empty `colab_reply`. Left unanswered, the kernel waits two minutes and then mounts Drive without
+it, and every `colab exec` on the runtime waits behind it. Here the wrapper intercepts any
+propagation failure (dropping the empty reply) and sends the kernel an error whenever the CLI
+leaves it unanswered, fails propagation, or the user cancels, so `drive.mount` ends at once. A
+line says when the kernel asks, since the CLI hands the consent over at once when Colab has it
+already, and another when the CLI did answer: Colab has the consent from then on, whatever becomes
+of the mount.
 
 Every line meant for the app goes to stdout and starts with `[colab-playground]`.
 """
@@ -77,6 +80,12 @@ def no_terminal(file, *args, **kwargs):
     return builtins.open(file, *args, **kwargs)
 
 
+# Set when google-colab-cli 0.8.1+ reports a Drive credential propagation failure
+# before sending an empty `colab_reply`, so `_Channel.send` drops that reply and
+# `answering` sends `refuse()` + `NOT_HANDED_OVER` instead.
+_propagation_failed = False
+
+
 class _Channel:
     """The kernel's stdin channel, noting whether the CLI answered the request."""
 
@@ -85,6 +94,8 @@ class _Channel:
         self.answered = False
 
     def send(self, message):
+        if _propagation_failed:
+            return None
         self.answered = True
         return self._channel.send(message)
 
@@ -120,6 +131,8 @@ def answering(hook):
     """`hook`, made to leave no request of the kernel unanswered."""
 
     def run(message, client):
+        global _propagation_failed
+        _propagation_failed = False
         watched = _Client(client)
         if message.get("content", {}).get("request", {}).get("authType") == "dfs_ephemeral":
             say(REQUESTED)
@@ -133,6 +146,8 @@ def answering(hook):
             refuse(message, client)
             say("%s %s: %s" % (FAILED, type(exc).__name__, exc))
             return True
+        finally:
+            _propagation_failed = False
         if handled and not watched.stdin_channel.answered:
             refuse(message, client)
             say(NOT_HANDED_OVER)
@@ -202,6 +217,17 @@ def main():
     automation.show_drive_auth_url = show_consent
     automation.open = no_terminal
     automation.ColabRuntime = guarded(automation.ColabRuntime)
+    # In google-colab-cli 0.8.1+, every propagation failure calls `_report_propagation_failure`
+    # right before sending an empty `colab_reply`. Wrap it when present so 0.8.0 and 0.8.1+
+    # both behave the same way.
+    report_failure = getattr(automation, "_report_propagation_failure", None)
+    if callable(report_failure):
+        def on_propagation_failure(*args, **kwargs):
+            global _propagation_failed
+            _propagation_failed = True
+            return report_failure(*args, **kwargs)
+
+        automation._report_propagation_failure = on_propagation_failure
     sys.stdin = Answers()
     try:
         from colab_cli.cli import main as colab  # noqa: PLC0415

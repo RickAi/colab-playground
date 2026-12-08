@@ -19,7 +19,7 @@ use colab_playground_core::backend::{
     Backend, PluginRunEvent, PluginRunOutcome, PluginRunSpec, RunTarget, Runtime, RuntimeRef,
     StopOptions,
 };
-use colab_playground_core::cli::Cli;
+use colab_playground_core::cli::{Cli, StopOutcome};
 use colab_playground_core::drive::DriveStep;
 use colab_playground_core::guard::GuardPolicy;
 use colab_playground_core::http::NoHttp;
@@ -327,7 +327,7 @@ fn cli_version_and_missing_toolchain() {
     let f = fixture();
     let tc = f.cfg.toolchain.clone().unwrap();
     let cli = Cli::new(Host::Local, tc.colab, f.cfg.base_env.clone());
-    assert_eq!(cli.version(&nc()).unwrap(), "0.8.0-fake");
+    assert_eq!(cli.version(&nc()).unwrap(), "0.8.1-fake");
 
     let mut cfg = f.cfg.clone();
     cfg.toolchain = Some(Toolchain {
@@ -2758,7 +2758,7 @@ fn probe_uses_configured_colab_path_instead_of_path_binary() {
     let expected = f.cfg.toolchain.clone().unwrap();
     let report = f.b.probe(&nc()).unwrap();
     assert_eq!(report.colab.as_deref(), Some(expected.colab.as_str()));
-    assert_eq!(report.colab_version.as_deref(), Some("0.8.0-fake"));
+    assert_eq!(report.colab_version.as_deref(), Some("0.8.1-fake"));
     assert_eq!(
         report.helper_python.as_deref(),
         Some(expected.helper_python.as_str())
@@ -2795,7 +2795,7 @@ fn probe_uses_configured_colab_path_instead_of_path_binary() {
         r2.colab.as_deref(),
         Some(custom_colab.to_string_lossy().as_ref())
     );
-    assert_eq!(r2.colab_version.as_deref(), Some("0.8.0-fake"));
+    assert_eq!(r2.colab_version.as_deref(), Some("0.8.1-fake"));
     assert_eq!(
         r2.helper_python.as_deref(),
         Some(custom_py.to_string_lossy().as_ref())
@@ -3406,5 +3406,110 @@ fn persistent_helper_reuses_worker_recovers_after_crash_and_preserves_parallel_o
         f.helper_call_pids().last().unwrap().1,
         post_keyring_pid,
         "pre-cancelled call should not discard the live worker"
+    );
+}
+
+#[test]
+fn drive_propagation_failure_on_cli_0_8_1_does_not_mark_connected_and_retries_on_legacy_too() {
+    // 0.8.1 sends an empty colab_reply even after reporting a propagation failure;
+    // the wrapper must still answer the kernel with an error, avoid recording Drive
+    // as connected, and ask the user again.
+    let f = fixture();
+    f.adopt_alice();
+    f.install_drive_plugin();
+    f.provision("drv081", Accelerator::None);
+    let mut saw_unrecorded_after_miss = false;
+    let (result, events) =
+        run_answering(&f, f.drive_run(true, Some("drv081")), &nc(), |n, a, s| {
+            if n == 2 {
+                saw_unrecorded_after_miss = !f.drive_on_record("drv081");
+                f.knob("drive_consent", json!(true));
+            }
+            f.b.confirm_drive_access(a, s).unwrap();
+        });
+    let out = result.unwrap();
+    assert!(
+        saw_unrecorded_after_miss,
+        "propagation failure must not mark drive_connected_at on the ledger"
+    );
+    assert!(
+        drive_steps(&events).contains(&DriveStep::Missed),
+        "expected Missed step on 0.8.1 propagation failure, got {:?}",
+        drive_steps(&events)
+    );
+    assert_eq!(f.drive_answers(&out.session), json!(["error", "ok"]));
+
+    // 0.8.0 left the kernel unanswered on propagation failure; keep supporting it.
+    let f_legacy = fixture();
+    f_legacy.adopt_alice();
+    f_legacy.install_drive_plugin();
+    f_legacy.knob("drive_legacy_no_reply", json!(true));
+    let (result, events) = run_answering(
+        &f_legacy,
+        f_legacy.drive_run(true, None),
+        &nc(),
+        |n, a, s| {
+            if n == 2 {
+                f_legacy.knob("drive_consent", json!(true));
+            }
+            f_legacy.b.confirm_drive_access(a, s).unwrap();
+        },
+    );
+    let out = result.unwrap();
+    assert!(drive_steps(&events).contains(&DriveStep::Missed));
+    assert_eq!(f_legacy.drive_answers(&out.session), json!(["error", "ok"]));
+}
+
+#[test]
+fn stop_and_reap_endpoint_treat_cli_0_8_1_missing_session_stderr_exit_1_as_not_found() {
+    let f = fixture();
+    let alice = f.adopt_alice();
+    let tc = f.cfg.toolchain.clone().unwrap();
+    let cli = Cli::new(Host::Local, tc.colab, f.cfg.base_env.clone());
+    let state = HostPath::new(f.state_file(&alice.id).to_string_lossy().into_owned());
+
+    assert_eq!(
+        cli.stop(&state, "no-such-session", &nc()).unwrap(),
+        StopOutcome::NotFound
+    );
+    let scratch = HostPath::new(f.root.join("hostdata").to_string_lossy().into_owned());
+    assert!(
+        !cli.reap_endpoint(&scratch, "m-s-already-gone", &nc())
+            .unwrap()
+    );
+}
+
+#[test]
+fn exec_and_exec_json_keep_remote_python_exceptions_distinct_from_cli_failures_on_0_8_1() {
+    let f = fixture();
+    let alice = f.adopt_alice();
+    f.provision("ex081", Accelerator::None);
+    let tc = f.cfg.toolchain.clone().unwrap();
+    let cli = Cli::new(Host::Local, tc.colab, f.cfg.base_env.clone());
+    let state = HostPath::new(f.state_file(&alice.id).to_string_lossy().into_owned());
+
+    // Remote Python exception (exits 1 in 0.8.1): `Cli::exec` returns Ok with stderr
+    // intact, and `Cli::exec_json` classifies missing result as Parse (not Other).
+    let out = cli
+        .exec(&state, "ex081", &[], "def broken(:\n", 30, &nc())
+        .expect("remote Python exception should return Ok from Cli::exec");
+    assert!(out.result.is_none());
+    assert!(out.stderr.contains("SyntaxError"), "stderr={}", out.stderr);
+
+    let err = cli
+        .exec_json(&state, "ex081", &[], "def broken(:\n", 30, &nc())
+        .unwrap_err();
+    assert!(
+        err.is(ErrorKind::Parse),
+        "expected Parse for remote Python exception, got {err:?}"
+    );
+
+    // Genuine CLI-level failures still return Err with their specific ErrorKind.
+    let gone = cli
+        .exec(&state, "no-such-session", &[], "print(1)\n", 30, &nc())
+        .unwrap_err();
+    assert!(
+        gone.is(ErrorKind::SessionGone),
+        "expected SessionGone, got {gone:?}"
     );
 }

@@ -34,12 +34,12 @@ fn install_script(method: InstallMethod) -> &'static str {
     match method {
         InstallMethod::Uv => {
             // The probe also finds `uv` in `~/.local/bin` (see `PROBE_SCRIPT`).
-            "PATH=\"$PATH:$HOME/.local/bin\"\ncommand -v uv >/dev/null 2>&1 || { echo 'uv: command not found' >&2; exit 127; }\nuv tool install google-colab-cli"
+            "PATH=\"$PATH:$HOME/.local/bin\"\ncommand -v uv >/dev/null 2>&1 || { echo 'uv: command not found' >&2; exit 127; }\nuv tool install --upgrade google-colab-cli"
         }
         InstallMethod::InstallUvThenCli => {
-            "curl -LsSf https://astral.sh/uv/install.sh | sh || exit 1\n\"$HOME/.local/bin/uv\" tool install google-colab-cli"
+            "curl -LsSf https://astral.sh/uv/install.sh | sh || exit 1\n\"$HOME/.local/bin/uv\" tool install --upgrade google-colab-cli"
         }
-        InstallMethod::PipUser => "python3 -m pip install --user google-colab-cli",
+        InstallMethod::PipUser => "python3 -m pip install --user --upgrade google-colab-cli",
     }
 }
 
@@ -1134,3 +1134,23 @@ const LEFTOVER_TRIES: u32 = 20;
 const LEFTOVER_RETRY: Duration = Duration::from_millis(500);
 /// How long `open` may take to hand the new version to Launch Services.
 const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_script_upgrades_existing_cli() {
+        for method in [
+            InstallMethod::Uv,
+            InstallMethod::InstallUvThenCli,
+            InstallMethod::PipUser,
+        ] {
+            let script = install_script(method);
+            assert!(
+                script.contains("--upgrade"),
+                "{method:?} script must pass --upgrade so outdated CLIs actually upgrade: {script}"
+            );
+        }
+    }
+}

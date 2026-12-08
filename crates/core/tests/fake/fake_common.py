@@ -56,6 +56,7 @@ DEFAULT_KNOBS = {
     "helper_fails": [],             # account-helper operations that exit at once with status 1
     "cli_api_broken": False,        # colab_cli cannot be imported
     "drive_consent": False,         # the user allowed access to Google Drive (fake_automation)
+    "drive_legacy_no_reply": False, # 0.8.0 behavior: leave kernel unanswered on propagation failure
     "drive_handover_hold": False,   # handing the Drive consent over waits while set
     "drive_mount_hold": False,      # a Drive mount waits while set, once it has the consent
     "keyring_during_refresh": None,  # {"<service>\u0000<user>": value or null}, applied by the next token refresh

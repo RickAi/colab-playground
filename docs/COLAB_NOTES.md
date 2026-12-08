@@ -134,8 +134,9 @@ when changing either.
   bills. `colab stop` cannot address it by name; it can be released through
   the CLI's API client (`Client.unassign(endpoint)`), or with a throw-away state
   file holding a placeholder record for that endpoint.
-- `colab stop` of an unknown name prints "not found" on **stdout** and exits
-  **0**. Confirm a stop by listing again.
+- `colab stop` of an unknown name printed "not found" on **stdout** and exited
+  **0** in 0.8.0; since 0.8.1 it prints "not found" on **stderr** and exits
+  **1**. Confirm a stop by listing again.
 - `IDLE` and `BUSY` in `colab status` are the CLI's own bookkeeping, not the
   kernel's state: `exec`, `repl`, `run`, `auth`, `drivemount` and `install`
   set `running` in the session's record while they run code and clear it
@@ -147,12 +148,12 @@ when changing either.
   not see it either: it tells nothing about
   [when Colab ends a runtime](#when-colab-ends-a-runtime).
 - The CLI keeps exactly **one** OAuth token, in the OS keyring
-  (`google-colab-cli` / `oauth_token`; SecretService over D-Bus in WSL) and has
-  no logout. A missing token makes *any* command start the copy-paste OAuth
-  flow: URL on stderr, then `input()` on stdin. For `colab exec` that stdin is
-  the code being executed. Watch stderr for "To authorize colab-cli" and kill
-  the process. A locked keyring prints "Could not read the OAuth token from the
-  OS keyring".
+  (`google-colab-cli` / `oauth_token`; SecretService over D-Bus in WSL);
+  `colab logout` was added in 0.8.1 (0.8.0 had none). A missing token makes
+  *any* command start the copy-paste OAuth flow: URL on stderr, then `input()`
+  on stdin. For `colab exec` that stdin is the code being executed. Watch
+  stderr for "To authorize colab-cli" and kill the process. A locked keyring
+  prints "Could not read the OAuth token from the OS keyring".
 - A legacy `~/.config/colab-cli/token.json` is migrated into the keyring when
   the keyring slot is empty, which matters while adding an account.
 - Most subcommands run a daily update check; `version`, `help`, `whoami`,
@@ -166,10 +167,12 @@ when changing either.
 - It runs **Python** in the runtime's Jupyter kernel (use `subprocess` for shell
   commands). `--timeout` is an *idle* limit (seconds without output; default
   30, 0 = none).
-- It exits **0 even when the code raises**; the traceback goes to stderr.
-  Snippets therefore print one marker line (`__CPG_RESULT__ {json}`) on success.
-  CLI-level failures exit 1: "appears to be lost (404/401)", "Session '…' not
-  found.", "Connection was lost.", "Timeout waiting for …".
+- In 0.8.0 it exited **0 even when the code raised**; since 0.8.1 a remote
+  Python exception exits non-zero (1, or `N` for `SystemExit(N)`), with the
+  traceback on stderr. Snippets therefore still print one marker line
+  (`__CPG_RESULT__ {json}`) on success. CLI-level failures also exit non-zero:
+  "appears to be lost (404/401)", "Session '…' not found.", "Connection was
+  lost.", "Timeout waiting for …".
 - `--env K=V` is implemented by prepending `os.environ[K] = V` to the code, so:
   - values **persist in the kernel process** afterwards;
   - the CLI records every executed cell locally, prelude included, in
@@ -192,6 +195,11 @@ when changing either.
 
 ## `colab ssh`
 
+- **Minimum CLI version 0.8.1:** since 2026-12-02, Colab runtimes reject
+  `/colab/ssh` WebSocket upgrades carrying an `Origin` header with **HTTP 403**.
+  CLI 0.8.0 sends `Origin` by default and fails on every fresh runtime; 0.8.1
+  passes `suppress_origin=True` (upstream #325). The app warns when the
+  installed CLI is below `0.8.1` and offers an in-app upgrade (`--upgrade`).
 - A runtime allows **one** concurrent `colab ssh` connection; a second gets
   **HTTP 429** ("Already-active SSH session"). Background status polling over
   ssh once blocked the tunnel (and vice versa). The tunnel owns the ssh slot;
@@ -232,12 +240,14 @@ runtime.
 - The CLI first checks whether the consent is there (a dry run). If not, it
   prints the consent URL, tries to open a browser and waits for Enter on
   `/dev/tty`, else on stdin, ignoring what it reads (end of input counts as
-  Enter). Then it hands the consent over and answers the kernel only if that
-  request returned HTTP 200; otherwise it prints "Error propagating" and leaves
-  the kernel waiting.
+  Enter). Then it hands the consent over: in 0.8.0 it answered the kernel only
+  if that request returned HTTP 200, and otherwise printed "Error propagating"
+  and left the kernel waiting; since 0.8.1 it reports the failure via
+  `_report_propagation_failure` and still sends an empty `colab_reply` (without
+  `error`), which `drive.mount` treats as an answered consent unless intercepted.
 - The whole call is limited to 600 s, and it exits **0** even when the mount
-  failed (the traceback goes to stderr), as `colab exec` does. Success prints
-  "Mounted at /content/drive".
+  failed (the traceback goes to stderr). Success prints "Mounted at
+  /content/drive".
 - DriveFS mounts on the mount point itself (`fuse.drive` in the mount table); the
   user's files are in `MyDrive` under it (Colab's check for an existing mount
   looks for `My Drive`). The mount point must be empty or missing.

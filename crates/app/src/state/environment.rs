@@ -173,6 +173,13 @@ impl AppState {
             .is_some_and(|report| report.colab.is_some())
     }
 
+    /// The installed `colab` CLI version when it is older than
+    /// [`colab_playground_core::cli::MIN_CLI_VERSION`].
+    pub fn outdated_cli_version(&self) -> Option<&str> {
+        let version = self.probe.ready()?.colab_version.as_deref()?;
+        colab_playground_core::cli::cli_version_below_min(version).then_some(version)
+    }
+
     pub fn checklist(&self) -> Checklist {
         checklist(
             crate::platform::environment_kind(),

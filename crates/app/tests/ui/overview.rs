@@ -254,3 +254,65 @@ fn the_first_step_is_wsl_on_windows_and_shell_tools_elsewhere() {
     let checking = checklist(EnvironmentKind::Wsl, &Load::Loading, &accounts);
     assert_eq!(checking.steps[0].state, StepState::Checking);
 }
+
+#[gpui::test]
+fn outdated_cli_shows_upgrade_banner_and_upgrades_in_place(cx: &mut TestAppContext) {
+    let mut app = TestApp::with(
+        cx,
+        Options {
+            failures: MockFailures {
+                cli_outdated: true,
+                ..MockFailures::default()
+            },
+            ..Options::default()
+        },
+    );
+    assert!(
+        app.shown("cli-upgrade-notice"),
+        "CLI below 0.8.1 must show the upgrade warning banner"
+    );
+
+    // The banner stays visible across pages until upgraded.
+    app.click(Route::Sessions.nav_selector());
+    assert!(app.shown("cli-upgrade-notice"));
+
+    // Clicking Upgrade CLI runs install_cli (--upgrade), re-probes, and clears the banner.
+    app.click("cli-upgrade-start");
+    assert!(
+        !app.shown("cli-upgrade-notice"),
+        "upgrading to 0.8.1 clears the upgrade warning banner"
+    );
+    assert_eq!(
+        app.read(|state, _| state.probe().ready().and_then(|r| r.colab_version.clone())),
+        Some("0.8.1".to_owned())
+    );
+}
+
+#[gpui::test]
+fn outdated_custom_colab_path_points_to_settings_instead_of_in_app_upgrade(
+    cx: &mut TestAppContext,
+) {
+    let mut app = TestApp::with(
+        cx,
+        Options {
+            failures: MockFailures {
+                cli_outdated: true,
+                ..MockFailures::default()
+            },
+            ..Options::default()
+        },
+    );
+    app.update_and_draw(|state, cx| {
+        state.set_toolchain(Some("/custom/venv/bin/colab".into()), None, cx);
+    });
+    app.settle();
+
+    assert!(app.shown("cli-upgrade-notice"));
+    assert!(
+        !app.shown("cli-upgrade-start"),
+        "custom colab_path must not offer start_install, which upgrades a different copy"
+    );
+    assert!(app.shown("cli-upgrade-settings"));
+    app.click("cli-upgrade-settings");
+    assert_eq!(app.route(), Route::Settings);
+}
