@@ -280,6 +280,8 @@ pub fn classify_failure(out: &ScriptOutput) -> Error {
         ErrorKind::ConnectionLost
     } else if has("Timeout waiting for") {
         ErrorKind::ExecTimeout
+    } else if has("ReadTimeout") || has("Read timed out") || has("ConnectTimeout") {
+        ErrorKind::Timeout
     } else {
         ErrorKind::Other
     };
@@ -494,7 +496,9 @@ impl Cli {
                     "`colab new` did not report READY: {}",
                     tail(&out.stdout, 300)
                 ));
-            } else if e.kind == ErrorKind::Other && allocation_read_timed_out(&out.stderr) {
+            } else if matches!(e.kind, ErrorKind::Other | ErrorKind::Timeout)
+                && allocation_read_timed_out(&out.stderr)
+            {
                 e = e.with_kind(ErrorKind::AllocationTimeout);
             } else if e.kind == ErrorKind::Other
                 && let Some(answer) = allocation_unavailable(&out.stderr)
