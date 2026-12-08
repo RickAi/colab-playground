@@ -528,7 +528,10 @@ impl Cli {
             timeout_secs,
         };
         let stdin = StdinMode::Bytes(format!("{EXEC_PREAMBLE}{code}").into_bytes());
-        let overall = Duration::from_secs(u64::from(timeout_secs.max(30)) * 4 + 120);
+        // Hard wall-clock cap above the CLI's idle `--timeout` so a hung
+        // jupyter_kernel_client WebSocket (pinging forever without reply) is
+        // killed promptly and retried instead of stalling the UI for 6-10 min.
+        let overall = Duration::from_secs(u64::from(timeout_secs.max(15)) + 30);
         let out = self.run(Some(state), &cmd, stdin, Some(overall), cancel, &mut |_| {})?;
         parse_exec_output(out)
     }

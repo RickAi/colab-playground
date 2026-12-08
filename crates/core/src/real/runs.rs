@@ -189,7 +189,7 @@ impl RealBackend {
                 session,
                 &env,
                 &vm::plugin_launch_snippet(&plugin.script),
-                120,
+                45,
                 cancel,
             )
             .map_err(|e| Error {
@@ -291,7 +291,7 @@ impl RealBackend {
                 env.push((vm::ENV_SCRUB_REQUIRED.into(), "1".into()));
             }
             let poll = cli
-                .exec_json(state, session, &env, &vm::plugin_poll_snippet(), 60, &nc)
+                .exec_json(state, session, &env, &vm::plugin_poll_snippet(), 20, &nc)
                 .and_then(|v| vm::parse_poll(&v))?;
             // The poll's printed output (log chunk, status) is recorded in the
             // CLI's history too. The VM side normally scrubs it already; if a
