@@ -199,7 +199,35 @@ impl RealBackend {
         // The CLI recorded the cell (with its --env prelude) in its local
         // history; scrub the secrets from it right away, success or not.
         self.scrub_history(session, secrets, events);
-        launched?;
+        if let Err(e) = launched {
+            let mut recovered = false;
+            if matches!(
+                e.kind,
+                ErrorKind::ConnectionLost | ErrorKind::ExecTimeout | ErrorKind::Timeout
+            ) {
+                let nc = CancelToken::new();
+                let check_env = vec![
+                    (vm::ENV_RUN_ID.into(), run_id.clone()),
+                    (vm::ENV_LOG_OFFSET.into(), "0".into()),
+                ];
+                for attempt in 0..3 {
+                    if attempt > 0 && self.inner.cfg.clock.sleep(Duration::from_secs(2), cancel).is_err() {
+                        return Err(Error::cancelled());
+                    }
+                    if let Ok(poll) = cli
+                        .exec_json(&state, session, &check_env, &vm::plugin_poll_snippet(), 30, &nc)
+                        .and_then(|v| vm::parse_poll(&v))
+                        && (poll.alive || poll.status.is_some())
+                    {
+                        recovered = true;
+                        break;
+                    }
+                }
+            }
+            if !recovered {
+                return Err(e);
+            }
+        }
         // The script runs now, whatever becomes of this app: a later one follows it from here.
         // Best effort, as a failed write only loses that.
         let _ = self
