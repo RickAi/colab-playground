@@ -18,10 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    error::{Error, ErrorKind, Result},
-    sessions::Accelerator,
-};
+use crate::error::{Error, ErrorKind, Result};
 
 /// Id of the bundled `llama-cpp` plugin's input for the context length (`plugins/llama-cpp`).
 pub const INPUT_CTX: &str = "ctx";
@@ -29,19 +26,6 @@ pub const INPUT_CTX: &str = "ctx";
 pub const INPUT_QUANT: &str = "quant";
 /// The quantisation that leaves the choice to the worker on the VM.
 pub const QUANT_AUTO: &str = "auto";
-
-/// GPU memory sizes (GiB) Colab hands out for an accelerator: an A100 is 40 or 80 GB, and
-/// which one cannot be requested. Empty for hardware without a GPU.
-pub fn vram_choices_gib(accelerator: Accelerator) -> &'static [u32] {
-    match accelerator {
-        Accelerator::T4 => &[15],
-        Accelerator::L4 => &[22],
-        Accelerator::A100 => &[40, 80],
-        Accelerator::H100 => &[80],
-        Accelerator::G4 => &[96],
-        Accelerator::None | Accelerator::TpuV5e1 | Accelerator::TpuV6e1 => &[],
-    }
-}
 
 /// MiB reserved for the CUDA context and driver.
 pub const RESERVE_MIB: f64 = 1024.0;

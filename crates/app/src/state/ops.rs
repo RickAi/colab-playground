@@ -48,7 +48,8 @@ pub enum Op {
     /// Listing runtimes on every account.
     Runtimes,
     SessionName,
-    Provision,
+    /// Starting one runtime (keyed by start).
+    Provision(u64),
     /// Stopping one runtime (keyed by runtime).
     Stop(u64),
     /// Moving one runtime's auto-stop (keyed by runtime).

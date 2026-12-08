@@ -197,6 +197,91 @@ pub fn uses_wsl() -> bool {
     environment_kind() == EnvironmentKind::Wsl
 }
 
+/// Where the tray icon shows, which decides what Settings calls that place and why it says
+/// closing quits when the setting is on but no icon shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayKind {
+    /// Windows' system tray, which is always there: the icon is missing only if adding it
+    /// failed.
+    SystemTray,
+    /// The macOS menu bar, which is always there too.
+    MenuBar,
+    /// A Linux desktop's tray, which some desktops lack: GNOME shows tray icons only with an
+    /// extension.
+    DesktopTray,
+}
+
+pub fn tray_kind() -> TrayKind {
+    if cfg!(windows) {
+        TrayKind::SystemTray
+    } else if cfg!(target_os = "macos") {
+        TrayKind::MenuBar
+    } else {
+        TrayKind::DesktopTray
+    }
+}
+
+/// The tray icon's picture where the system draws a PNG: the drawing nearest the size it shows
+/// at. Windows shows tray icons at 16 to 32 pixels; Ely draws Linux's at 64. macOS shows an SF
+/// Symbol instead.
+#[cfg(windows)]
+pub const TRAY_PNG: &[u8] = include_bytes!("../../../assets/icon/png/icon-32.png");
+#[cfg(not(windows))]
+pub const TRAY_PNG: &[u8] = include_bytes!("../../../assets/icon/png/icon-64.png");
+
+/// How long the app waits for a Linux desktop to say whether a tray shows icons. It has just
+/// taken one, so it answers at once unless it is stuck.
+#[cfg(target_os = "linux")]
+const TRAY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a tray shows the icon the desktop took. On Linux the program that takes icons (the
+/// StatusNotifierWatcher) can run with no tray to show them, as in a GNOME session where a KDE
+/// program started one, so it is asked; a desktop that does not answer counts as no tray.
+#[cfg(target_os = "linux")]
+pub fn tray_shows_icons() -> bool {
+    ask_tray_watcher().unwrap_or_else(|error| {
+        log::warn!("tray: could not learn whether a tray shows icons: {error:#}");
+        false
+    })
+}
+
+/// Elsewhere the system shows every tray icon it takes.
+#[cfg(not(target_os = "linux"))]
+pub fn tray_shows_icons() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn ask_tray_watcher() -> anyhow::Result<bool> {
+    use anyhow::Context as _;
+    let (done, answer) = std::sync::mpsc::channel();
+    // Off this thread: a stuck bus must not hang the app.
+    std::thread::Builder::new()
+        .name("tray-watcher".into())
+        .spawn(move || {
+            done.send(futures::executor::block_on(tray_host_registered()))
+                .ok();
+        })?;
+    let registered = answer
+        .recv_timeout(TRAY_ANSWER_WAIT)
+        .with_context(|| format!("no answer in {TRAY_ANSWER_WAIT:?}"))??;
+    Ok(registered)
+}
+
+#[cfg(target_os = "linux")]
+async fn tray_host_registered() -> zbus::Result<bool> {
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    let connection = zbus::Connection::session().await?;
+    let watcher = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&connection)
+        .destination(WATCHER)?
+        .path("/StatusNotifierWatcher")?
+        .interface(WATCHER)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    watcher.get_property("IsStatusNotifierHostRegistered").await
+}
+
 /// Microsoft's guide to installing WSL, offered when it is missing.
 pub const WSL_INSTALL_URL: &str = "https://learn.microsoft.com/windows/wsl/install";
 
@@ -258,6 +343,33 @@ pub fn cjk_font_candidates(language: Language) -> Vec<&'static str> {
         Language::KoKr => [korean, simplified, traditional, japanese],
     };
     order.into_iter().flatten().copied().collect()
+}
+
+/// The platform's CJK candidate families that appear in `installed`, each listed once.
+pub fn installed_cjk_fonts(installed: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for family in cjk_font_candidates(Language::EnUs) {
+        if !found.iter().any(|name| name == family) && installed.iter().any(|name| name == family) {
+            found.push(family.to_owned());
+        }
+    }
+    found
+}
+
+/// Immediate CJK fallback list used before the background `all_font_names()` scan completes.
+/// CoreText (macOS) and DirectWrite (Windows) skip uninstalled families in the fallback list, so
+/// the first frame already gets the language's preferred CJK faces without blocking startup.
+/// Linux leaves this `None` until installed families are known because gpui's Linux loader
+/// propagates missing-family errors with `?`.
+pub fn initial_font_fallbacks(language: Language) -> Option<FontFallbacks> {
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
+        return None;
+    }
+    let candidates: Vec<String> = cjk_font_candidates(language)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    (!candidates.is_empty()).then(|| FontFallbacks::from_fonts(candidates))
 }
 
 /// The fallback list for the root text style: the candidates for `language` that appear in
@@ -422,8 +534,8 @@ pub fn quit_bindings() -> Vec<gpui::KeyBinding> {
 }
 
 /// macOS has no Cmd+H / Cmd+Q without an app menu (gpui builds the menu bar only from `set_menus`),
-/// so bind them and install the menu there. Windows and Linux quit by closing the
-/// window, which the close check already covers.
+/// so bind them and install the minimal menu there. Windows and Linux quit from the tray icon's
+/// menu or by closing the window, which the close check already covers.
 pub fn install_quit(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {

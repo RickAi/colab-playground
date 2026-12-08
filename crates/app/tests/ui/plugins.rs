@@ -609,9 +609,10 @@ fn the_overview_shows_the_enabled_plugins_left_on_it(cx: &mut TestAppContext) {
         .map(|settings| settings.overview_hidden.into_iter().collect::<Vec<_>>());
     assert_eq!(hidden, Some(vec!["hello-web".to_owned()]));
 
-    // The built-in one comes off without being turned off; with no card left, no section.
+    // The built-in ones come off without being turned off; with no card left, no section.
     app.click(Route::Plugins.nav_selector());
     app.click(&overview_selector("llama-cpp"));
+    app.click(&overview_selector("notebook-job"));
     app.click(Route::Overview.nav_selector());
     assert!(!app.shown(QUICK_DEPLOY_SELECTOR));
     assert!(app.read(|state, _| state.plugin("llama-cpp").is_some_and(|p| p.enabled)));

@@ -1,6 +1,8 @@
 //! Quitting while runtimes still bill. The window's close check (Ely's `guard_close`, which
-//! covers the drawn and the system close) calls [`AppState::request_quit`]; when something is
-//! billing, or the app cannot tell, it opens the quit prompt instead of quitting.
+//! covers the drawn and the system close) calls [`AppState::request_quit`] unless the window
+//! closes into the tray, and so do Quit in the tray icon's menu and Cmd+Q; when something is
+//! billing, or the app cannot tell, it opens the quit prompt instead of quitting, and a window
+//! closed into the tray opens again to show it.
 //!
 //! "Leave running" is only described as watched by a watchdog for runtimes that have one;
 //! runtimes opened elsewhere, or whose watchdog on the runtime is not armed (it failed, was
@@ -63,14 +65,14 @@ pub enum QuitState {
 impl AppState {
     pub fn billing(&self) -> Billing {
         let mut billing = Billing {
-            provisioning: self.ops.is_running(Op::Provision),
+            provisioning: self.is_provisioning(),
             running_plugin: self.ops.is_running(Op::PluginRun),
             ..Billing::default()
         };
         match &self.sessions.runtimes {
             Load::Ready(view) => {
                 for runtime in &view.runtimes {
-                    // Stops on its own only if the watchdog on the runtime is armed with a deadline.
+                    // Stops on its own only if the runtime's watchdog is armed with a deadline.
                     let watched = runtime
                         .tracked
                         .as_ref()
@@ -122,8 +124,8 @@ impl AppState {
         cx.notify();
     }
 
-    /// A close or Quit: with nothing billing the app quits, otherwise the quit prompt opens.
-    /// The window itself never closes on request; quitting closes it (see `approve_quit`).
+    /// A close that quits, or Quit: with nothing billing the app quits, otherwise the quit prompt
+    /// opens. The window itself never closes on request; quitting closes it (see `approve_quit`).
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         if self.quit == QuitState::Approved {
             // Already quitting.
@@ -138,6 +140,7 @@ impl AppState {
         }
         if matches!(self.overlay, Some(Overlay::Quit(_))) {
             // Already asking (maybe mid "Stop all"): keep that prompt as it is.
+            self.show_quit_prompt(cx);
             return;
         }
         if !matches!(self.sessions.runtimes, Load::Ready(_)) {
@@ -161,6 +164,7 @@ impl AppState {
             billing,
             failures: Vec::new(),
         }));
+        self.show_quit_prompt(cx);
         cx.notify();
     }
 
@@ -210,7 +214,7 @@ impl AppState {
             return;
         }
         self.stop_all_pending = true;
-        self.ops.cancel(Op::Provision);
+        self.cancel_starts();
         self.ops.cancel(Op::PluginRun);
         if let Some(Overlay::Quit(prompt)) = &mut self.overlay {
             prompt.failures.clear();
@@ -229,7 +233,7 @@ impl AppState {
         }
         if self.stop_all_pending
             && !self.ops.is_running(Op::StopAll)
-            && !self.ops.is_running(Op::Provision)
+            && !self.is_provisioning()
             && !self.ops.is_running(Op::PluginRun)
         {
             self.stop_everything(cx);
@@ -302,6 +306,8 @@ impl AppState {
                 if let Some(Overlay::Quit(prompt)) = &mut state.overlay {
                     prompt.failures = failures;
                 }
+                // The window may have closed into the tray meanwhile.
+                state.show_quit_prompt(cx);
                 state.load_runtimes(cx);
                 cx.notify();
             },

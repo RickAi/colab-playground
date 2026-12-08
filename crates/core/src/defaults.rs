@@ -36,6 +36,10 @@ pub struct Defaults {
     /// Wait between provisioning attempts. Default 20 s.
     #[serde(with = "serde_dur")]
     pub retry_delay: Duration,
+    /// How long to keep asking while Colab has no free machine with the accelerator. Default
+    /// 30 min; zero does not wait.
+    #[serde(with = "serde_dur")]
+    pub max_wait: Duration,
     /// What to do when no attempt met the spec. Default stop and fail.
     pub on_exhausted: OnExhausted,
     /// Usage poll interval while the account has sessions. Default 30 s.
@@ -66,6 +70,7 @@ impl Default for Defaults {
             max_concurrent_sessions: 2,
             max_attempts: 3,
             retry_delay: Duration::from_secs(20),
+            max_wait: Duration::from_secs(30 * 60),
             on_exhausted: OnExhausted::StopAndFail,
             usage_poll_active: Duration::from_secs(30),
             usage_poll_idle: Duration::from_secs(5 * 60),
@@ -95,6 +100,7 @@ impl Defaults {
             min_vram_mib: self.min_vram_mib,
             max_attempts: self.max_attempts,
             retry_delay: self.retry_delay,
+            max_wait: self.max_wait,
             on_exhausted: self.on_exhausted,
             guard: self.guard_policy(),
         }
@@ -103,7 +109,7 @@ impl Defaults {
     pub fn session_limit(&self) -> SessionLimit {
         SessionLimit {
             max_concurrent: self.max_concurrent_sessions,
-            reserved: 0,
+            starting: Vec::new(),
         }
     }
 
@@ -127,6 +133,7 @@ mod tests {
         assert_eq!(d.max_concurrent_sessions, 2);
         assert_eq!(d.max_attempts, 3);
         assert_eq!(d.retry_delay, Duration::from_secs(20));
+        assert_eq!(d.max_wait, Duration::from_secs(1800));
         assert_eq!(d.on_exhausted, OnExhausted::StopAndFail);
         assert_eq!(d.usage_poll_interval(true), Duration::from_secs(30));
         assert_eq!(d.usage_poll_interval(false), Duration::from_secs(300));
@@ -159,6 +166,7 @@ mod tests {
         };
         let spec = d.provision_spec("s1");
         assert_eq!(spec.max_attempts, 4);
+        assert_eq!(spec.max_wait, d.max_wait);
         assert_eq!(spec.accelerator, Accelerator::L4);
         assert_eq!(spec.guard.max_runtime, d.max_runtime);
         assert_eq!(d.session_limit().max_concurrent, 2);

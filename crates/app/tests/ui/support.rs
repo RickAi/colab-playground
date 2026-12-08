@@ -11,18 +11,16 @@
 //! ```
 //!
 //! Elements are found by gpui debug selectors (`VisualTestContext::debug_bounds`): Ely's own
-//! (`segment theme.dark`, `option-list`, ...) or the app's, set with `colab_playground::ui::tagged`.
-//! After every input the harness settles: runs the executor until parked, refreshes the window
-//! and parks again, so re-renders, observers and background tasks (settings saves, backend
-//! calls) finish. Each app gets its own temporary config directory; the real config dir is
-//! never touched.
+//! (`segment theme.dark`, `option-list`, ...) or the app's, set with
+//! `colab_playground::ui::tagged`. After every input the harness settles: runs the executor until
+//! parked, refreshes the window and parks again, so re-renders, observers and background tasks
+//! (settings saves, backend calls) finish. Each app gets its own temporary config directory; the
+//! real config dir is never touched.
 //!
 //! The backend is always core's headless `MockBackend` (a `ManualClock`, zero step delay so
 //! virtual time only moves when a test calls [`TestApp::advance`]). There is no way to build a
 //! real backend here. Failures can be set before start ([`Options::failures`]; `cli_missing`
 //! only works that way) or flipped mid-test ([`TestApp::set_failures`]).
-
-#![allow(dead_code)]
 
 use std::{
     path::{Path, PathBuf},
@@ -104,7 +102,7 @@ pub struct TestApp<'a> {
     pub cancel_switch: CancelSwitch,
     /// Acts while a backend call waits (see [`WaitHook`]).
     pub wait_hook: WaitHook,
-    config: Option<TempDir>,
+    _config: Option<TempDir>,
     config_dir: Option<PathBuf>,
 }
 
@@ -130,7 +128,7 @@ impl<'a> TestApp<'a> {
             clock: started.clock,
             cancel_switch: started.cancel_switch,
             wait_hook: started.wait_hook,
-            config: started.config,
+            _config: started.config,
             config_dir: started.config_dir,
         };
         app.settle();
@@ -264,12 +262,6 @@ impl<'a> TestApp<'a> {
     /// Keystrokes such as `"tab"`, `"enter"` or `"secondary-z"`, then settles.
     pub fn press(&mut self, keystrokes: &str) {
         self.cx.simulate_keystrokes(keystrokes);
-        self.settle();
-    }
-
-    /// Text typed into the focused field, then settles.
-    pub fn type_text(&mut self, text: &str) {
-        self.cx.simulate_input(text);
         self.settle();
     }
 
@@ -430,7 +422,6 @@ fn start(cx: &mut TestAppContext, options: Options) -> Started {
 /// window would hide (opening one runs the executor).
 pub struct Launch {
     pub state: Entity<AppState>,
-    pub mock: MockBackend,
     _config: Option<TempDir>,
 }
 
@@ -439,7 +430,6 @@ impl Launch {
         let started = start(cx, options);
         Launch {
             state: started.state,
-            mock: started.mock,
             _config: started.config,
         }
     }
@@ -469,6 +459,12 @@ pub fn settle(cx: &mut VisualTestContext) {
 pub fn click_at(cx: &mut VisualTestContext, at: gpui::Point<Pixels>) {
     cx.simulate_click(at, Modifiers::none());
     settle(cx);
+}
+
+/// Clicks Sessions in the navigation and checks that it is now the current page.
+pub fn on_sessions(app: &mut TestApp<'_>) {
+    app.click(Route::Sessions.nav_selector());
+    assert_eq!(app.route(), Route::Sessions);
 }
 
 /// `debug_bounds` takes `&'static str`; selectors built at run time are leaked (tests only).

@@ -7,7 +7,14 @@
 //!
 //! # Script transport
 //!
-//! A script is never interpolated into a command line. Every invocation is
+//! A script is never interpolated into a command line.
+//!
+//! On [`Host::Local`] (unix), `bash` is launched directly with `execve`
+//! (`bash -c <script> bash <arg>...`, or `-lc` when [`ScriptRequest::login_shell`]
+//! is set), with the environment applied to the process and `process_group(0)`
+//! isolating the job so it can be killed as a group.
+//!
+//! Under [`Host::Wsl`] (Windows), every invocation is
 //!
 //! ```text
 //! bash -lc 'eval "$(printf %s "$1" | { base64 -d 2>/dev/null || base64 -D; })"' bash <b64 bootstrap> <b64 script> <job> <n-env> <b64 KEY=VALUE>... <b64 arg>...
@@ -19,16 +26,15 @@
 //! Windows → WSL command line, so quoting cannot corrupt anything. Large
 //! payloads (Python helpers, plugin scripts) travel on stdin. Under WSL the
 //! environment is passed positionally (the Windows process environment does
-//! not reach WSL); locally it is set on the process so the login shell sees an
-//! overridden `HOME` before reading profile files.
+//! not reach WSL).
 //!
 //! # Process trees
 //!
-//! Scripts run as a background job with job control enabled, so they get their
-//! own process group; the bootstrap reports its id on stderr. Killing a
-//! [`HostChild`] (explicitly, on cancellation, or on drop) sends `SIGTERM` and
-//! then `SIGKILL` to the whole group *on the host*, which also works for
-//! processes inside WSL where killing `wsl.exe` alone would not.
+//! Scripts run in their own process group (`process_group(0)` locally; job
+//! control in the bootstrap under WSL, which reports the group id on stderr).
+//! Killing a [`HostChild`] (explicitly, on cancellation, or on drop) sends
+//! `SIGTERM` and then `SIGKILL` to the whole group *on the host*, which also
+//! works for processes inside WSL where killing `wsl.exe` alone would not.
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -211,6 +217,9 @@ pub struct ScriptRequest {
     pub stdin: StdinMode,
     /// Kill the script after this long ([`Host::run`] returns `Timeout`).
     pub timeout: Option<Duration>,
+    /// Start `bash` as a login shell (`-lc`) on [`Host::Local`] so profile-managed
+    /// `PATH` entries are visible (used by probe and CLI install).
+    pub login_shell: bool,
 }
 
 impl ScriptRequest {
@@ -246,6 +255,10 @@ impl ScriptRequest {
     }
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = Some(d);
+        self
+    }
+    pub fn login_shell(mut self) -> Self {
+        self.login_shell = true;
         self
     }
 }
@@ -298,8 +311,12 @@ pub struct Invocation {
     pub args: Vec<String>,
     /// Environment variables set on the spawned process itself.
     pub env: Vec<(String, String)>,
+    /// Inherited environment variables removed on the spawned process before `env` is applied.
+    pub env_remove: Vec<String>,
     /// Whether to pass `CREATE_NO_WINDOW` (Windows).
     pub no_window: bool,
+    /// Put the spawned process in its own process group (unix).
+    pub process_group: bool,
 }
 
 pub fn is_env_key(key: &str) -> bool {
@@ -320,6 +337,18 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+fn validate_env_keys(env: &[(String, String)]) -> Result<()> {
+    for (k, _) in env {
+        if !is_env_key(k) {
+            return Err(Error::invalid(
+                "env",
+                format!("invalid environment variable name {k:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Encodes the `bash` argument vector (everything after `bash`).
 ///
 /// With `positional_env` the environment travels as base64 arguments decoded by
@@ -329,14 +358,7 @@ pub(crate) fn encode_bash_args(
     job: bool,
     positional_env: bool,
 ) -> Result<Vec<String>> {
-    for (k, _) in &req.env {
-        if !is_env_key(k) {
-            return Err(Error::invalid(
-                "env",
-                format!("invalid environment variable name {k:?}"),
-            ));
-        }
-    }
+    validate_env_keys(&req.env)?;
     let mut args = vec![
         "-lc".to_owned(),
         BOOTSTRAP.to_owned(),
@@ -375,6 +397,10 @@ impl Host {
         }
     }
 
+    pub(crate) fn is_local_posix(&self) -> bool {
+        matches!(self, Host::Local) && !cfg!(windows)
+    }
+
     /// Computes how a script would be launched, without spawning anything.
     ///
     /// `job` runs the script in its own process group (always used by
@@ -389,11 +415,20 @@ impl Host {
                         "POSIX scripts cannot run on a Windows Host::Local; use Host::Wsl",
                     ));
                 }
+                validate_env_keys(&req.env)?;
+                let flag = if req.login_shell { "-lc" } else { "-c" };
+                let mut args = Vec::with_capacity(3 + req.args.len());
+                args.push(flag.to_owned());
+                args.push(req.script.clone());
+                args.push(SCRIPT_NAME.to_owned());
+                args.extend(req.args.iter().cloned());
                 Ok(Invocation {
                     program: "bash".to_owned(),
-                    args: encode_bash_args(req, job, false)?,
+                    args,
                     env: req.env.clone(),
+                    env_remove: Vec::new(),
                     no_window: false,
+                    process_group: job,
                 })
             }
             Host::Wsl { distro } => {
@@ -424,7 +459,9 @@ impl Host {
                     program: "wsl.exe".to_owned(),
                     args,
                     env: vec![("WSL_UTF8".to_owned(), "1".to_owned())],
+                    env_remove: Vec::new(),
                     no_window: true,
+                    process_group: false,
                 })
             }
         }
@@ -457,7 +494,25 @@ impl Host {
                 Error::new(ErrorKind::Unsupported).detail("WSL is only available on Windows")
             );
         }
-        let inv = self.invocation(&req, true)?;
+        // Only the unix login-environment step below changes inv.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut inv = self.invocation(&req, true)?;
+        #[cfg(unix)]
+        if matches!(self, Host::Local)
+            && !req.login_shell
+            && !req.env.iter().any(|(k, _)| k == "HOME")
+        {
+            let delta = local_login_env_delta();
+            if !delta.unset.is_empty() {
+                inv.env_remove = delta.unset.clone();
+            }
+            if !delta.set.is_empty() {
+                let mut merged = Vec::with_capacity(delta.set.len() + inv.env.len());
+                merged.extend_from_slice(&delta.set);
+                merged.extend(inv.env);
+                inv.env = merged;
+            }
+        }
         let (stdin_cfg, initial) = match req.stdin {
             StdinMode::Null => (Stdio::null(), None),
             StdinMode::Bytes(b) => (Stdio::piped(), Some(b)),
@@ -481,7 +536,14 @@ impl Host {
             });
         }
         let wsl = matches!(self, Host::Wsl { .. });
-        Ok(HostChild::start(self.clone(), child, stdin, wsl))
+        let initial_pgid = inv.process_group.then(|| child.id());
+        Ok(HostChild::start(
+            self.clone(),
+            child,
+            stdin,
+            wsl,
+            initial_pgid,
+        ))
     }
 
     /// Runs `program` directly (no shell) on the local machine. Only valid for
@@ -502,7 +564,9 @@ impl Host {
             program: program.to_owned(),
             args: args.to_vec(),
             env: env.to_vec(),
+            env_remove: Vec::new(),
             no_window: cfg!(windows),
+            process_group: false,
         };
         let child = spawn_invocation(&inv, Stdio::null()).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
@@ -510,7 +574,7 @@ impl Host {
             }
             _ => Error::from(e),
         })?;
-        let mut child = HostChild::start(Host::Local, child, None, false);
+        let mut child = HostChild::start(Host::Local, child, None, false, None);
         child.direct = true;
         collect(&mut child, timeout, cancel, &mut |_| LineAction::Continue)
     }
@@ -546,27 +610,91 @@ impl Host {
     /// Reports what is available on this host. Spawns real processes; never
     /// call it from tests.
     pub fn probe(&self) -> ProbeReport {
+        self.probe_cancel(&CancelToken::new()).unwrap_or_default()
+    }
+
+    pub(crate) fn probe_cancel(&self, cancel: &CancelToken) -> Result<ProbeReport> {
+        if cancel.is_cancelled() {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
+        let (mut report, host_ready) = self.probe_wsl(cancel)?;
+        if !host_ready {
+            return Ok(report);
+        }
+        let req = ScriptRequest::new(with_shebang_python(PROBE_SCRIPT))
+            .login_shell()
+            .timeout(Duration::from_secs(60));
+        match self.run_quiet(req, cancel) {
+            Ok(out) => report.apply_probe_output(&out.stdout),
+            Err(e) if e.is(ErrorKind::Cancelled) => return Err(e),
+            Err(e) => report.errors.push(e.to_string()),
+        }
+        Ok(report)
+    }
+
+    /// Probes host tools alongside a configured `colab` toolchain in one host
+    /// script, skipping PATH `colab` discovery and combining resolution,
+    /// `colab version`, and the `keyring` import check.
+    pub(crate) fn probe_with_toolchain(
+        &self,
+        configured: &Toolchain,
+        env: &[(String, String)],
+        cancel: &CancelToken,
+    ) -> Result<ConfiguredProbe> {
+        if cancel.is_cancelled() {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
+        let (mut report, host_ready) = self.probe_wsl(cancel)?;
+        if !host_ready {
+            return Ok(ConfiguredProbe::HostNotReady(report));
+        }
+        if configured.needs_resolution() && !configured.colab.starts_with('/') {
+            return Err(colab_path_error(&configured.colab, "not_absolute", None));
+        }
+        let mut req = ScriptRequest::new(with_shebang_python(PROBE_CONFIGURED_SCRIPT))
+            .arg(&configured.colab)
+            .arg(&configured.helper_python)
+            .login_shell()
+            .timeout(Duration::from_secs(60));
+        req.env = env.to_vec();
+        let out = self.run_quiet(req, cancel)?;
+        report.apply_probe_output(&out.stdout);
+        let resolved = if configured.needs_resolution() {
+            parse_resolution(&configured.colab, &out.stdout)?
+        } else {
+            configured.clone()
+        };
+        let version = parse_probe_version_output(&out.stdout);
+        Ok(ConfiguredProbe::Ready {
+            report,
+            toolchain: resolved,
+            version,
+        })
+    }
+
+    fn probe_wsl(&self, cancel: &CancelToken) -> Result<(ProbeReport, bool)> {
         let mut report = ProbeReport::default();
-        let cancel = CancelToken::new();
         if let Host::Wsl { .. } = self {
             if !cfg!(windows) {
                 report.errors.push("wsl requires Windows".into());
-                return report;
+                return Ok((report, false));
             }
             let inv = Invocation {
                 program: "wsl.exe".into(),
                 args: vec!["-l".into(), "-q".into()],
                 env: vec![("WSL_UTF8".into(), "1".into())],
+                env_remove: Vec::new(),
                 no_window: true,
+                process_group: false,
             };
             match spawn_invocation(&inv, Stdio::null()) {
                 Ok(child) => {
-                    let mut child = HostChild::start(Host::Local, child, None, true);
+                    let mut child = HostChild::start(Host::Local, child, None, true, None);
                     child.direct = true;
                     match collect(
                         &mut child,
                         Some(Duration::from_secs(30)),
-                        &cancel,
+                        cancel,
                         &mut |_| LineAction::Continue,
                     ) {
                         Ok(out) => {
@@ -583,25 +711,50 @@ impl Host {
                                 ));
                             }
                         }
+                        Err(e) if e.is(ErrorKind::Cancelled) => return Err(e),
                         Err(e) => report.errors.push(e.to_string()),
                     }
                 }
                 Err(e) => {
                     report.errors.push(format!("wsl.exe: {e}"));
-                    return report;
+                    return Ok((report, false));
                 }
             }
             if report.wsl_distros.is_empty() {
-                return report;
+                return Ok((report, false));
             }
         }
-        let req =
-            ScriptRequest::new(with_shebang_python(PROBE_SCRIPT)).timeout(Duration::from_secs(60));
-        match self.run_quiet(req, &cancel) {
-            Ok(out) => report.apply_probe_output(&out.stdout),
-            Err(e) => report.errors.push(e.to_string()),
+        Ok((report, true))
+    }
+}
+
+pub(crate) enum ConfiguredProbe {
+    HostNotReady(ProbeReport),
+    Ready {
+        report: ProbeReport,
+        toolchain: Toolchain,
+        version: ScriptOutput,
+    },
+}
+
+fn parse_probe_version_output(stdout: &str) -> ScriptOutput {
+    let mut code = None;
+    let mut lines = Vec::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("CPG ") else {
+            continue;
+        };
+        if let Some(c) = rest.strip_prefix("colab_version_code=") {
+            code = c.trim().parse().ok();
+        } else if let Some(l) = rest.strip_prefix("colab_version_out=") {
+            lines.push(l);
         }
-        report
+    }
+    ScriptOutput {
+        code,
+        stdout: lines.join("\n"),
+        stderr: String::new(),
+        killed: false,
     }
 }
 
@@ -641,15 +794,59 @@ for t in bash ssh ssh-keygen git uv python3 colab; do
   p=$(command -v "$t" 2>/dev/null) && printf 'CPG %s=%s\n' "$t" "$p"
 done
 if c=$(command -v colab 2>/dev/null); then
-  v=$("$c" version 2>/dev/null | head -n 1)
-  printf 'CPG colab_version=%s\n' "${v#Version: }"
   r=$(readlink -f "$c" 2>/dev/null || printf %s "$c")
   py=$(shebang_python "$r")
   [ -n "$py" ] && printf 'CPG helper_python=%s\n' "$py"
-  [ -n "$py" ] && "$py" -c 'import keyring' >/dev/null 2>&1 && printf 'CPG keyring=ok\n'
+  if [ -n "$py" ]; then
+    "$py" -c 'import keyring' >/dev/null 2>&1 &
+    kr_pid=$!
+  fi
+  v=$("$c" version 2>/dev/null | head -n 1)
+  printf 'CPG colab_version=%s\n' "${v#Version: }"
+  if [ -n "$py" ]; then
+    wait "$kr_pid" && printf 'CPG keyring=ok\n'
+  fi
 fi
 [ -f "$HOME/.ssh/id_ed25519.pub" ] || [ -f "$HOME/.ssh/id_ecdsa.pub" ] && printf 'CPG ssh_key=present\n'
 printf 'CPG home=%s\n' "$HOME"
+"#;
+
+/// Combined probe script when a `colab` toolchain is configured: probes host
+/// tools without touching any `colab` on PATH, optionally resolves
+/// `helper_python` from `$1`, runs `"$1" version`, and checks `import keyring`.
+const PROBE_CONFIGURED_SCRIPT: &str = r#"orig_path=$PATH
+PATH="$PATH:$HOME/.local/bin"
+for t in bash ssh ssh-keygen git uv python3; do
+  p=$(command -v "$t" 2>/dev/null) && printf 'CPG %s=%s\n' "$t" "$p"
+done
+PATH=$orig_path
+[ -f "$HOME/.ssh/id_ed25519.pub" ] || [ -f "$HOME/.ssh/id_ecdsa.pub" ] && printf 'CPG ssh_key=present\n'
+printf 'CPG home=%s\n' "$HOME"
+c=$1
+py=$2
+if [ -z "$py" ]; then
+  [ -e "$c" ] || { echo "CPG reason=not_found"; exit 0; }
+  r=$(readlink -f -- "$c" 2>/dev/null || printf %s "$c")
+  [ -f "$r" ] || { echo "CPG reason=not_a_file"; exit 0; }
+  [ -x "$r" ] || { echo "CPG reason=not_executable"; exit 0; }
+  py=$(shebang_python "$r")
+  case "$py" in *python*) ;; *) echo "CPG reason=no_python_shebang"; exit 0 ;; esac
+  [ -x "$py" ] || { printf 'CPG interpreter=%s\nCPG reason=interpreter_missing\n' "$py"; exit 0; }
+  printf 'CPG helper_python=%s\n' "$py"
+fi
+"$py" -c 'import keyring' >/dev/null 2>&1 &
+kr_pid=$!
+v_out=$("$c" version 2>&1)
+v_code=$?
+wait "$kr_pid"
+kr_code=$?
+printf 'CPG colab_version_code=%s\n' "$v_code"
+while IFS= read -r v_line || [ -n "$v_line" ]; do
+  printf 'CPG colab_version_out=%s\n' "$v_line"
+done <<<"$v_out"
+if [ "$v_code" -eq 0 ] && [ "$kr_code" -eq 0 ]; then
+  printf 'CPG keyring=ok\n'
+fi
 "#;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -782,6 +979,7 @@ impl Toolchain {
         }
         let mut req = ScriptRequest::new(with_shebang_python(RESOLVE_SCRIPT))
             .arg(&self.colab)
+            .login_shell()
             .timeout(Duration::from_secs(60));
         req.env = env.to_vec();
         let out = host.run_quiet(req, cancel)?;
@@ -839,14 +1037,168 @@ pub fn parse_resolution(colab: &str, stdout: &str) -> Result<Toolchain> {
     }
 }
 
+#[cfg(any(unix, test))]
+const LOGIN_ENV_MARKER: &[u8] = b"\x1eCPG-ENV\0";
+#[cfg(any(unix, test))]
+const LOGIN_ENV_END: &[u8] = b"\x1eCPG-ENV-END\0";
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LoginEnvDelta {
+    set: Vec<(String, String)>,
+    unset: Vec<String>,
+}
+
+/// Login-profile environment changes cached once per process, so local `bash -c`
+/// commands still see `PATH`, `XDG_DATA_HOME`, proxies, and `unset`s from profile
+/// files without re-sourcing the profile on every spawn.
+#[cfg(unix)]
+fn local_login_env_delta() -> &'static LoginEnvDelta {
+    use std::collections::HashMap;
+    use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::{OnceLock, mpsc};
+
+    static DELTA: OnceLock<LoginEnvDelta> = OnceLock::new();
+    DELTA.get_or_init(|| {
+        let base: HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        // Use bash's `compgen -e` builtin instead of `env -0` so older macOS
+        // `/usr/bin/env` (which lacks `-0`) works without an external binary.
+        let Ok(mut child) = Command::new("bash")
+            .args([
+                "-lc",
+                r#"__cpg_dump() { local __cpg_keys __cpg_k; __cpg_keys=$(compgen -e) || return 1; printf '\036CPG-ENV\0'; while IFS= read -r __cpg_k; do [ -n "$__cpg_k" ] && printf '%s=%s\0' "$__cpg_k" "${!__cpg_k}"; done <<< "$__cpg_keys"; printf '\036CPG-ENV-END\0'; }; __cpg_dump"#,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+        else {
+            return LoginEnvDelta::default();
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return LoginEnvDelta::default();
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(LOGIN_ENV_END.len()).any(|w| w == LOGIN_ENV_END) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(buf);
+        });
+        let captured = rx.recv_timeout(Duration::from_secs(5)).ok();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let exited = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => break None,
+            }
+        };
+        if exited.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let Some(buf) = captured else {
+            return LoginEnvDelta::default();
+        };
+        if exited.is_some_and(|s| !s.success()) {
+            return LoginEnvDelta::default();
+        }
+        parse_login_env_delta(&buf, &base)
+    })
+}
+
+#[cfg(any(unix, test))]
+fn is_shell_internal_env_key(k: &str) -> bool {
+    matches!(
+        k,
+        "SHLVL" | "_" | "PWD" | "OLDPWD" | "BASH_EXECUTION_STRING"
+    )
+}
+
+#[cfg(any(unix, test))]
+fn parse_login_env_delta(
+    stdout: &[u8],
+    base: &std::collections::HashMap<String, String>,
+) -> LoginEnvDelta {
+    use std::collections::HashSet;
+
+    let Some(start) = stdout
+        .windows(LOGIN_ENV_MARKER.len())
+        .position(|w| w == LOGIN_ENV_MARKER)
+    else {
+        return LoginEnvDelta::default();
+    };
+    let rest = &stdout[start + LOGIN_ENV_MARKER.len()..];
+    let Some(end) = rest
+        .windows(LOGIN_ENV_END.len())
+        .position(|w| w == LOGIN_ENV_END)
+    else {
+        return LoginEnvDelta::default();
+    };
+    let mut set = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in rest[..end].split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((k, v)) = s.split_once('=') else {
+            continue;
+        };
+        if is_shell_internal_env_key(k) {
+            continue;
+        }
+        seen.insert(k);
+        if base.get(k).map(String::as_str) != Some(v) {
+            set.push((k.to_owned(), v.to_owned()));
+        }
+    }
+    if seen.is_empty() {
+        return LoginEnvDelta::default();
+    }
+    let mut unset: Vec<String> = base
+        .keys()
+        .filter(|k| !is_shell_internal_env_key(k) && !seen.contains(k.as_str()))
+        .cloned()
+        .collect();
+    unset.sort();
+    LoginEnvDelta { set, unset }
+}
+
 fn spawn_invocation(inv: &Invocation, stdin: Stdio) -> std::io::Result<Child> {
     let mut cmd = Command::new(&inv.program);
     cmd.args(&inv.args)
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for k in &inv.env_remove {
+        cmd.env_remove(k);
+    }
     for (k, v) in &inv.env {
         cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        if inv.process_group {
+            cmd.process_group(0);
+        }
     }
     #[cfg(windows)]
     {
@@ -856,6 +1208,19 @@ fn spawn_invocation(inv: &Invocation, stdin: Stdio) -> std::io::Result<Child> {
         }
     }
     cmd.spawn()
+}
+
+fn exit_status_code(status: std::process::ExitStatus, direct: bool) -> Option<i32> {
+    if let Some(code) = status.code() {
+        return Some(code);
+    }
+    #[cfg(unix)]
+    if !direct {
+        use std::os::unix::process::ExitStatusExt as _;
+        return status.signal().map(|sig| 128 + sig);
+    }
+    let _ = direct;
+    None
 }
 
 /// A running script. Dropping it kills the whole process tree.
@@ -880,9 +1245,15 @@ impl std::fmt::Debug for HostChild {
 
 impl HostChild {
     /// `wsl` marks output that passes through `wsl.exe`, which may be UTF-16LE.
-    fn start(host: Host, mut child: Child, stdin: Option<ChildStdin>, wsl: bool) -> HostChild {
+    fn start(
+        host: Host,
+        mut child: Child,
+        stdin: Option<ChildStdin>,
+        wsl: bool,
+        initial_pgid: Option<u32>,
+    ) -> HostChild {
         let (tx, rx) = mpsc::channel();
-        let pgid = Arc::new(Mutex::new(None));
+        let pgid = Arc::new(Mutex::new(initial_pgid));
         if let Some(out) = child.stdout.take() {
             spawn_reader(out, Stream::Stdout, wsl, tx.clone(), pgid.clone());
         }
@@ -923,12 +1294,17 @@ impl HostChild {
         self.stdin = None;
     }
 
+    /// Takes ownership of the stdin pipe (only with [`StdinMode::Pipe`]).
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+
     /// Returns the exit code if the process has exited (`Some(None)` = signal).
     pub fn try_wait(&mut self) -> Option<Option<i32>> {
         if self.exit.is_none()
             && let Ok(Some(status)) = self.child.try_wait()
         {
-            self.exit = Some(status.code());
+            self.exit = Some(exit_status_code(status, self.direct));
         }
         self.exit
     }
@@ -937,7 +1313,11 @@ impl HostChild {
         if let Some(code) = self.exit {
             return code;
         }
-        let code = self.child.wait().ok().and_then(|s| s.code());
+        let code = self
+            .child
+            .wait()
+            .ok()
+            .and_then(|s| exit_status_code(s, self.direct));
         self.exit = Some(code);
         code
     }
@@ -974,6 +1354,9 @@ impl HostChild {
             {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline {
+                    // Reap a local process-group leader as soon as SIGTERM ends it,
+                    // so `kill -0 -- "-$pgid"` does not wait on a zombie.
+                    let _ = self.try_wait();
                     if let Ok(Some(_)) = killer.try_wait() {
                         break;
                     }
@@ -983,9 +1366,15 @@ impl HostChild {
                 let _ = killer.wait();
             }
         }
-        let _ = self.child.kill();
-        let code = self.child.wait().ok().and_then(|s| s.code());
-        self.exit = Some(code);
+        if self.exit.is_none() {
+            let _ = self.child.kill();
+            let code = self
+                .child
+                .wait()
+                .ok()
+                .and_then(|s| exit_status_code(s, self.direct));
+            self.exit = Some(code);
+        }
     }
 }
 
@@ -1393,13 +1782,113 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn local_invocation_sets_env_on_process() {
+    fn local_invocation_runs_bash_directly_with_process_env() {
         let req = ScriptRequest::new("true").env("HOME", "/tmp/x").arg("a");
         let inv = Host::Local.invocation(&req, true).unwrap();
         assert_eq!(inv.program, "bash");
         assert_eq!(inv.env, vec![("HOME".to_owned(), "/tmp/x".to_owned())]);
-        assert_eq!(inv.args[6], "0");
-        assert_eq!(decode(&inv.args[7]), "a");
+        assert_eq!(inv.args, vec!["-c", "true", SCRIPT_NAME, "a"]);
+        assert!(inv.process_group);
+
+        let login = Host::Local
+            .invocation(&ScriptRequest::new("true").login_shell(), false)
+            .unwrap();
+        assert_eq!(login.args, vec!["-lc", "true", SCRIPT_NAME]);
+        assert!(!login.process_group);
+
+        let bad = ScriptRequest::new("true").env("BAD-KEY", "x");
+        assert!(
+            Host::Local
+                .invocation(&bad, true)
+                .unwrap_err()
+                .is(ErrorKind::InvalidInput)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_direct_round_trips_args_env_stdin_and_exit_code() {
+        let req = ScriptRequest::new(
+            "shopt -q login_shell && echo login=1 || echo login=0; printf 'a1=[%s] a2=[%s] n=%s\\n' \"$1\" \"$2\" \"$#\"; printf 'env=[%s]\\n' \"$CPG_T\"; cat; exit 7",
+        )
+        .arg("héllo 'q' \"d\" $(x) `y`")
+        .arg("line1\nline2\n")
+        .env("CPG_T", "v=1 ñ\n")
+        .stdin_bytes("from stdin ✓\n");
+        let out = Host::Local.run_quiet(req, &CancelToken::new()).unwrap();
+        assert_eq!(out.code, Some(7));
+        assert!(out.stdout.contains("login=0"), "{}", out.stdout);
+        assert!(
+            out.stdout.contains("a1=[héllo 'q' \"d\" $(x) `y`]"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("a2=[line1\nline2\n] n=2"),
+            "{}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("env=[v=1 ñ\n]"), "{}", out.stdout);
+        assert!(out.stdout.contains("from stdin ✓"));
+        assert!(out.stderr.is_empty(), "{}", out.stderr);
+    }
+
+    #[test]
+    fn login_env_delta_skips_noise_and_shell_internals() {
+        let mut base = std::collections::HashMap::new();
+        base.insert("PATH".to_owned(), "/usr/bin".to_owned());
+        base.insert("UNCHANGED".to_owned(), "1".to_owned());
+        base.insert("REMOVED_BY_PROFILE".to_owned(), "old".to_owned());
+        base.insert("SHLVL".to_owned(), "1".to_owned());
+        let mut raw = b"profile banner\n".to_vec();
+        raw.extend_from_slice(LOGIN_ENV_MARKER);
+        raw.extend_from_slice(
+            b"PATH=/opt/homebrew/bin:/usr/bin\0UNCHANGED=1\0XDG_DATA_HOME=/data\0SHLVL=2\0_=/usr/bin/env\0PWD=/tmp\0",
+        );
+        raw.extend_from_slice(LOGIN_ENV_END);
+        raw.extend_from_slice(b"TRAILING=ignored\0");
+        assert_eq!(
+            parse_login_env_delta(&raw, &base),
+            LoginEnvDelta {
+                set: vec![
+                    ("PATH".to_owned(), "/opt/homebrew/bin:/usr/bin".to_owned()),
+                    ("XDG_DATA_HOME".to_owned(), "/data".to_owned()),
+                ],
+                unset: vec!["REMOVED_BY_PROFILE".to_owned()],
+            }
+        );
+
+        let mut empty = LOGIN_ENV_MARKER.to_vec();
+        empty.extend_from_slice(LOGIN_ENV_END);
+        assert_eq!(
+            parse_login_env_delta(&empty, &base),
+            LoginEnvDelta::default()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_invocation_removes_env_before_applying_overrides() {
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let inv = Invocation {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf 'manifest=[%s] home=[%s]' \"${CARGO_MANIFEST_DIR-unset}\" \"${HOME-unset}\""
+                    .into(),
+            ],
+            env: vec![("HOME".into(), "/override".into())],
+            env_remove: vec!["CARGO_MANIFEST_DIR".into(), "HOME".into()],
+            no_window: false,
+            process_group: false,
+        };
+        let child = spawn_invocation(&inv, Stdio::null()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "manifest=[unset] home=[/override]"
+        );
     }
 
     #[cfg(windows)]
@@ -1434,6 +1923,12 @@ mod tests {
         assert!(r.keyring_ok);
         let tc = r.toolchain().unwrap();
         assert!(tc.helper_python.ends_with("/bin/python"));
+
+        let ver = parse_probe_version_output(
+            "CPG colab_version_code=0\nCPG colab_version_out=Version: 0.8.0\n",
+        );
+        assert_eq!(ver.code, Some(0));
+        assert_eq!(ver.stdout, "Version: 0.8.0");
     }
 
     #[test]
@@ -1568,10 +2063,12 @@ mod tests {
             program: "bash".into(),
             args,
             env: vec![],
+            env_remove: vec![],
             no_window: false,
+            process_group: false,
         };
         let child = spawn_invocation(&inv, Stdio::piped()).unwrap();
-        let mut child = HostChild::start(Host::Local, child, None, false);
+        let mut child = HostChild::start(Host::Local, child, None, false, None);
         let mut pipe = child.child.stdin.take().unwrap();
         pipe.write_all("from stdin ✓\n".as_bytes()).unwrap();
         drop(pipe);

@@ -92,6 +92,10 @@ pub struct Settings {
     pub language: LanguagePref,
     #[serde(default, deserialize_with = "lenient")]
     pub appearance: AppearancePref,
+    /// Closing the window leaves the app running behind its tray icon, where the desktop
+    /// shows one.
+    #[serde(default, deserialize_with = "lenient")]
+    pub close_to_tray: OnByDefault,
     /// Policy defaults for new runtimes (core's `Defaults`; pushed to the backend). Read field by
     /// field: a bad value resets only that field, and the reset is reported.
     #[serde(default, skip_deserializing)]

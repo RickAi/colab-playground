@@ -1,0 +1,140 @@
+api = 1
+id = "notebook-job"
+version = "0.1.0"
+# No `needs = ["hf_token"]`: the notebook runs as root on the runtime and can read whatever the
+# worker was started with, so the saved token would reach any notebook. A token typed into
+# "hf_token" for a run is meant for the notebook.
+
+[name]
+en = "Run a notebook"
+zh-CN = "运行笔记本"
+zh-TW = "執行筆記本"
+ja = "ノートブックを実行"
+ko = "노트북 실행"
+
+[description]
+en = "Run a Jupyter or Colab notebook from a link, top to bottom, without keeping a browser tab open, and follow what it prints here. Afterwards the executed notebook and the files it saved in /content/outputs can be opened and downloaded through a forwarded port."
+zh-CN = "按链接把 Jupyter 或 Colab 笔记本从头到尾运行一遍，不用一直开着浏览器标签页，并在这里查看它打印的内容。运行结束后，可以通过转发的端口打开和下载执行后的笔记本，以及它保存在 /content/outputs 中的文件。"
+zh-TW = "依連結把 Jupyter 或 Colab 筆記本從頭到尾執行一遍，不必一直開著瀏覽器分頁，並在這裡查看它印出的內容。執行結束後，可以透過轉送的連接埠開啟並下載執行後的筆記本，以及它存放在 /content/outputs 中的檔案。"
+ja = "リンク先の Jupyter / Colab ノートブックを、ブラウザーのタブを開いたままにせず最初から最後まで実行し、出力をここで確認できます。終わったら、実行済みのノートブックと /content/outputs に保存されたファイルを、転送したポートから開いてダウンロードできます。"
+ko = "링크로 지정한 Jupyter 또는 Colab 노트북을 브라우저 탭을 열어 두지 않고 처음부터 끝까지 실행하고, 출력을 여기에서 확인합니다. 끝나면 실행된 노트북과 /content/outputs에 저장된 파일을 전달된 포트로 열고 내려받을 수 있습니다."
+
+[provision]
+# The cheapest GPU; a notebook that needs no GPU runs on "CPU only" in the form.
+accelerator = "T4"
+min_vram_mib = 0
+high_mem = false
+
+[[inputs]]
+id = "notebook"
+type = "text"
+required = true
+[inputs.label]
+en = "Notebook link"
+zh-CN = "笔记本链接"
+zh-TW = "筆記本連結"
+ja = "ノートブックのリンク"
+ko = "노트북 링크"
+[inputs.help]
+en = "An https link to an .ipynb file. Links copied from GitHub, Hugging Face or \"Open in Colab\" work as they are. A notebook on Google Drive must be shared with \"Anyone with the link\". Cells that need the Colab page, such as mounting Drive or uploading a file, cannot run here."
+zh-CN = "指向 .ipynb 文件的 https 链接。从 GitHub、Hugging Face 或「在 Colab 中打开」复制的链接可以直接使用。Google 云端硬盘上的笔记本需要设为「知道链接的任何人」可查看。需要 Colab 网页本身的单元格（例如挂载云端硬盘、上传文件）无法在这里运行。"
+zh-TW = "指向 .ipynb 檔案的 https 連結。從 GitHub、Hugging Face 或「在 Colab 中開啟」複製的連結可以直接使用。Google 雲端硬碟上的筆記本需要設為「知道連結的任何人」可檢視。需要 Colab 網頁本身的儲存格（例如掛接雲端硬碟、上傳檔案）無法在這裡執行。"
+ja = ".ipynb ファイルへの https リンク。GitHub、Hugging Face、「Colab で開く」からコピーしたリンクはそのまま使えます。Google ドライブ上のノートブックは「リンクを知っている全員」に共有してください。Colab のページそのものが必要なセル（ドライブのマウントやファイルのアップロードなど）はここでは実行できません。"
+ko = ".ipynb 파일을 가리키는 https 링크. GitHub, Hugging Face 또는 \"Colab에서 열기\"에서 복사한 링크는 그대로 쓸 수 있습니다. Google 드라이브의 노트북은 \"링크가 있는 모든 사용자\"에게 공유해야 합니다. 드라이브 마운트나 파일 업로드처럼 Colab 페이지 자체가 필요한 셀은 여기에서 실행할 수 없습니다."
+
+[[inputs]]
+id = "parameters"
+type = "text"
+[inputs.label]
+en = "Parameters"
+zh-CN = "参数"
+zh-TW = "參數"
+ja = "パラメーター"
+ko = "매개변수"
+[inputs.help]
+en = "Optional, as JSON, e.g. {\"epochs\": 3}. A value replaces the default of the Colab form field (# @param) with its name; the others are set in a new cell after the cell tagged \"parameters\", as papermill does, or at the top."
+zh-CN = "可选，JSON 格式，例如 {\"epochs\": 3}。同名的 Colab 表单字段（# @param）的默认值会被替换；其余的值会像 papermill 那样写进标记为 \"parameters\" 的单元格之后的新单元格，没有这样的单元格时写在最前面。"
+zh-TW = "選填，JSON 格式，例如 {\"epochs\": 3}。同名的 Colab 表單欄位（# @param）的預設值會被取代；其餘的值會像 papermill 那樣寫進標記為 \"parameters\" 的儲存格之後的新儲存格，沒有這樣的儲存格時寫在最前面。"
+ja = "省略可。JSON 形式（例：{\"epochs\": 3}）。同じ名前の Colab フォーム項目（# @param）の既定値を置き換えます。それ以外の値は、papermill と同じく \"parameters\" タグの付いたセルの後ろに追加するセルで設定します（そのセルがなければ先頭）。"
+ko = "선택 사항, JSON 형식(예: {\"epochs\": 3}). 같은 이름의 Colab 양식 필드(# @param)의 기본값을 바꿉니다. 나머지 값은 papermill처럼 \"parameters\" 태그가 붙은 셀 뒤에 새 셀을 추가해 설정하며, 그런 셀이 없으면 맨 앞에 추가합니다."
+
+[[inputs]]
+id = "hf_token"
+type = "secret"
+[inputs.label]
+en = "Hugging Face token for the notebook (optional)"
+zh-CN = "提供给笔记本的 Hugging Face 令牌（可选）"
+zh-TW = "提供給筆記本的 Hugging Face 權杖（選填）"
+ja = "ノートブックに渡す Hugging Face トークン（省略可）"
+ko = "노트북에 전달할 Hugging Face 토큰(선택 사항)"
+[inputs.help]
+en = "Set as HF_TOKEN for the notebook's code, for gated models or uploading results, and used to download a notebook from a private Hugging Face repo. Give it only to notebooks you trust: their code can read it."
+zh-CN = "会设置为笔记本代码的 HF_TOKEN，用于受限模型或上传结果，也用于从私有 Hugging Face 仓库下载笔记本。只提供给你信任的笔记本：它的代码可以读取这个令牌。"
+zh-TW = "會設定為筆記本程式碼的 HF_TOKEN，用於受限模型或上傳結果，也用於從私有 Hugging Face 儲存庫下載筆記本。只提供給你信任的筆記本：它的程式碼可以讀取這個權杖。"
+ja = "ノートブックのコードの HF_TOKEN として設定され（ゲート付きモデルや結果のアップロード用）、非公開の Hugging Face リポジトリからノートブックをダウンロードするときにも使います。信頼できるノートブックにだけ渡してください。そのコードはトークンを読み取れます。"
+ko = "노트북 코드의 HF_TOKEN으로 설정되며(게이트 모델이나 결과 업로드용), 비공개 Hugging Face 저장소에서 노트북을 내려받을 때도 쓰입니다. 신뢰하는 노트북에만 전달하세요. 그 코드는 토큰을 읽을 수 있습니다."
+
+[[inputs]]
+id = "port"
+type = "number"
+default = 8001
+min = 1024
+max = 65535
+[inputs.label]
+en = "Results server port on the VM"
+zh-CN = "VM 上的结果服务端口"
+zh-TW = "VM 上的結果服務連接埠"
+ja = "VM 上の結果サーバー ポート"
+ko = "VM의 결과 서버 포트"
+
+[run]
+script = "worker.py"
+
+[[stages]]
+id = "fetch"
+[stages.label]
+en = "Download the notebook"
+zh-CN = "下载笔记本"
+zh-TW = "下載筆記本"
+ja = "ノートブックをダウンロード"
+ko = "노트북 다운로드"
+
+[[stages]]
+id = "run"
+[stages.label]
+en = "Run the cells"
+zh-CN = "运行单元格"
+zh-TW = "執行儲存格"
+ja = "セルを実行"
+ko = "셀 실행"
+
+[[stages]]
+id = "results"
+[stages.label]
+en = "Prepare the results"
+zh-CN = "准备结果"
+zh-TW = "準備結果"
+ja = "結果を用意"
+ko = "결과 준비"
+
+[[endpoints]]
+id = "results"
+port_input = "port"
+path = "/"
+health = "/health"
+kind = "http"
+[endpoints.label]
+en = "Executed notebook and saved files"
+zh-CN = "执行后的笔记本和保存的文件"
+zh-TW = "執行後的筆記本與存放的檔案"
+ja = "実行済みのノートブックと保存されたファイル"
+ko = "실행된 노트북과 저장된 파일"
+
+[[keep]]
+path = "/content/outputs"
+[keep.label]
+en = "The executed notebook and the files it saved"
+zh-CN = "执行后的笔记本和它保存的文件"
+zh-TW = "執行後的筆記本與它存放的檔案"
+ja = "実行済みのノートブックと、それが保存したファイル"
+ko = "실행된 노트북과 노트북이 저장한 파일"

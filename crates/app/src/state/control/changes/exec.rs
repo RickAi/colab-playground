@@ -246,7 +246,7 @@ fn code_op(id: &str) -> Op {
 
 impl AppState {
     /// `exec`: runs code on a named runtime of the active account and follows it.
-    pub(in crate::state) fn control_exec(
+    pub(in crate::state::control) fn control_exec(
         &mut self,
         args: ExecArgs,
         cx: &mut Context<Self>,
@@ -365,7 +365,7 @@ impl AppState {
     }
 
     /// How many operations run code now.
-    pub(in crate::state) fn running_code(&self) -> usize {
+    pub(in crate::state::control) fn running_code(&self) -> usize {
         self.operations
             .list
             .iter()

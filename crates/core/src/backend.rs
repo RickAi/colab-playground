@@ -321,6 +321,19 @@ pub enum CodeLanguage {
     Bash,
 }
 
+impl CodeLanguage {
+    /// Every language, the default first.
+    pub const ALL: [CodeLanguage; 2] = [CodeLanguage::Python, CodeLanguage::Bash];
+
+    /// Its name as it is serialized.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CodeLanguage::Python => "python",
+            CodeLanguage::Bash => "bash",
+        }
+    }
+}
+
 /// Code that [`Backend::start_code`] started, as the calls that follow it name it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeRun {
@@ -721,5 +734,16 @@ mod tests {
         takes(None);
         fn send_sync<T: Send + Sync + ?Sized>() {}
         send_sync::<dyn Backend>();
+    }
+
+    #[test]
+    fn a_language_is_named_as_it_is_serialized() {
+        assert_eq!(CodeLanguage::ALL[0], CodeLanguage::default());
+        for language in CodeLanguage::ALL {
+            assert_eq!(
+                serde_json::to_value(language).expect("serializes"),
+                language.as_str()
+            );
+        }
     }
 }

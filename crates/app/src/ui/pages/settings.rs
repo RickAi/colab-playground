@@ -1,5 +1,6 @@
-//! Settings: language and appearance (live and persisted), the policy defaults for new
-//! runtimes, where the CLI lives, control from the command line, and build information.
+//! Settings: language and appearance (live and persisted), closing into the tray, the policy
+//! defaults for new runtimes, where the CLI lives, control from the command line, and build
+//! information.
 
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant, CopyButton},
@@ -21,9 +22,10 @@ use colab_playground_core::updater::SelfUpdate;
 use crate::{
     backend::Build,
     i18n::{keys, tr, tr_args},
+    platform::{self, TrayKind},
     route::Route,
     settings::LanguagePref,
-    state::{AppState, SettingsFocus, appearance_pref, ely_appearance},
+    state::{AppState, SettingsFocus, TrayStatus, appearance_pref, ely_appearance},
     ui::{Inputs, metrics, overlays::unsupported_reason, tagged},
 };
 
@@ -35,6 +37,7 @@ pub const APPEARANCE_SELECTOR: &str = "settings-appearance";
 pub const FILE_SELECTOR: &str = "settings-file";
 pub const FILE_PATH_SELECTOR: &str = "settings-file-path";
 pub const OPEN_FOLDER_SELECTOR: &str = "settings-file-open";
+pub const TRAY_SELECTOR: &str = "settings-tray";
 
 /// The label of a language choice in the shown language.
 pub fn language_label(pref: LanguagePref, state: &AppState, cx: &App) -> SharedString {
@@ -163,6 +166,53 @@ fn general(state: &AppState, handle: &Entity<AppState>, cx: &App) -> impl IntoEl
                 .description(tr(cx, keys::SETTINGS_APPEARANCE_DESCRIPTION))
                 .control(tagged(APPEARANCE_SELECTOR, appearance)),
         )
+        .row(tray_row(state, handle, cx))
+}
+
+/// The tray row's text, as message keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayText {
+    pub title: &'static str,
+    pub description: &'static str,
+}
+
+/// What the row calls the place the icon shows in, and why closing quits when the setting is on
+/// but no icon shows. A pure function of the platform's [`TrayKind`], so every OS's text is
+/// checked on any host.
+pub fn tray_text(kind: TrayKind, status: TrayStatus) -> TrayText {
+    let title = match kind {
+        TrayKind::MenuBar => keys::SETTINGS_MENU_BAR_TITLE,
+        TrayKind::SystemTray | TrayKind::DesktopTray => keys::SETTINGS_TRAY_TITLE,
+    };
+    let description = match (status, kind) {
+        (TrayStatus::Absent | TrayStatus::Shown, TrayKind::MenuBar) => {
+            keys::SETTINGS_MENU_BAR_DESCRIPTION
+        }
+        (TrayStatus::Absent | TrayStatus::Shown, TrayKind::SystemTray | TrayKind::DesktopTray) => {
+            keys::SETTINGS_TRAY_DESCRIPTION
+        }
+        (TrayStatus::Unavailable, TrayKind::SystemTray) => keys::SETTINGS_TRAY_FAILED,
+        (TrayStatus::Unavailable, TrayKind::MenuBar) => keys::SETTINGS_MENU_BAR_FAILED,
+        (TrayStatus::Unavailable, TrayKind::DesktopTray) => keys::SETTINGS_TRAY_UNAVAILABLE,
+    };
+    TrayText { title, description }
+}
+
+/// Whether closing the window leaves the app running in the tray, and why it quits instead when
+/// no icon shows.
+fn tray_row(state: &AppState, handle: &Entity<AppState>, cx: &App) -> SettingsRow {
+    let toggle = handle.clone();
+    let text = tray_text(platform::tray_kind(), state.tray_status());
+    SettingsRow::new(tr(cx, text.title))
+        .description(tr(cx, text.description))
+        .control(tagged(
+            TRAY_SELECTOR,
+            Switch::new(TRAY_SELECTOR, state.close_to_tray_setting())
+                .name(tr(cx, text.title))
+                .on_change(move |on, _, cx| {
+                    toggle.update(cx, |state, cx| state.set_close_to_tray(on, cx))
+                }),
+        ))
 }
 
 fn about(state: &AppState, handle: &Entity<AppState>, cx: &App) -> impl IntoElement {

@@ -38,25 +38,23 @@ use colab_playground_core::{
     provision::{ProvisionEvent, ProvisionOutcome, ProvisionSpec},
     sessions::Accelerator,
     tunnel::{TunnelId, TunnelInfo, TunnelSpec, TunnelState},
-    usage::published_rate,
+    usage::RateFigure,
 };
 use ely_gpui_component::{feedback::Toast, primitives::Severity};
 use gpui::Context;
 use serde::Serialize;
 
-use super::{
-    AccountDialog, AppState, Load, Op, Overlay, ProvisionPhase, SignInStatus, UpdatePhase,
-    control::RuntimeAnswer,
-    ops::key_of,
-    runtime_label,
-    tunnels::{FORWARD_START_PORT, local_url},
-};
+use super::RuntimeAnswer;
 use crate::{
     control::{
         CancelArgs, CloseForwardArgs, Code, ExtendArgs, ForwardArgs, OperationState, RefreshArgs,
         SetAutoStopArgs, StartArgs, StopArgs, SwitchAccountArgs,
     },
     i18n::{keys, tr_args},
+    state::{
+        AccountDialog, AppState, FORWARD_START_PORT, Load, Op, Overlay, ProvisionPhase,
+        SignInStatus, Start, UpdatePhase, key_of, local_url, provision::push_step, runtime_label,
+    },
 };
 
 /// Operations that ended and can still be read; older ones are forgotten.
@@ -256,23 +254,52 @@ struct StartPreview<'a> {
     high_mem: bool,
     min_vram_mib: Option<u32>,
     attempts: u32,
-    /// An estimate (`≈` in the window).
-    estimated_rate_cu_per_hour: f64,
-    rate_source: RateSource,
+    /// The highest of `estimated_rates` that is known, `null` when none is.
+    estimated_rate_cu_per_hour: Option<f64>,
+    rate_source: Option<RateSource>,
     #[serde(serialize_with = "serde_secs::option::serialize")]
     rate_measured_at: Option<SystemTime>,
+    /// What it is expected to burn on each card it can get (`≈` in the window).
+    estimated_rates: Vec<RateAnswer>,
     /// When it stops on its own.
     policy: &'a GuardPolicy,
     session_limit: LimitAnswer,
 }
 
+/// What a runtime is expected to burn on one card it can get.
 #[derive(Serialize)]
+struct RateAnswer {
+    /// The card's memory where the hardware comes in several sizes.
+    vram_gib: Option<u32>,
+    /// `null` while the app has not measured it and nobody published it.
+    cu_per_hour: Option<f64>,
+    source: Option<RateSource>,
+    #[serde(serialize_with = "serde_secs::option::serialize")]
+    measured_at: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RateSource {
     /// What a runtime on this hardware burned when the app last measured one.
     Measured,
     /// What other users published for this hardware.
     Published,
+}
+
+/// A figure as the preview gives it: the rate, where it comes from and when it was measured.
+fn figure_answer(
+    figure: Option<RateFigure>,
+) -> (Option<f64>, Option<RateSource>, Option<SystemTime>) {
+    match figure {
+        Some(RateFigure::Measured(reading)) => (
+            Some(reading.cu_per_hour),
+            Some(RateSource::Measured),
+            Some(reading.at),
+        ),
+        Some(RateFigure::Published(rate)) => (Some(rate), Some(RateSource::Published), None),
+        None => (None, None, None),
+    }
 }
 
 #[derive(Serialize)]
@@ -538,6 +565,16 @@ impl AppState {
         }
         spec.validate()
             .map_err(|error| Refusal::new(Code::InvalidRequest, error.to_string()))?;
+        // Refused here, so a preview says what the start would do; core refuses it too.
+        if self.is_being_started(&spec.name) {
+            return Err(Refusal::new(
+                Code::InvalidRequest,
+                format!(
+                    "{} is being started already; wait for it, cancel it, or give another --name",
+                    spec.name
+                ),
+            ));
+        }
         if !args.yes {
             let preview = self.start_preview(&account, email.as_deref(), &spec);
             return Ok(self.reply(Body::Preview(Preview::Start(preview))));
@@ -570,16 +607,6 @@ impl AppState {
     /// The active account and its email, or why a start cannot begin now.
     fn start_refusal(&self) -> Result<(AccountId, Option<String>), Refusal> {
         let active = self.active_account()?;
-        if self.is_provisioning() {
-            let name = self
-                .new_session
-                .as_ref()
-                .map_or("a runtime", |session| session.spec.name.as_str());
-            return Err(Refusal::new(
-                Code::AlreadyStarting,
-                format!("{name} is being started already; wait for it, or cancel it, first"),
-            ));
-        }
         if self.new_session_holds_a_form() {
             return Err(Refusal::new(
                 Code::FormOpen,
@@ -604,13 +631,22 @@ impl AppState {
 
     /// Whether the New session dialog is open with what someone entered: the form, or after a
     /// start that failed or was cancelled, the values to try again with and why it ended. One
-    /// that shows a runtime it started holds nothing more to act on.
+    /// that shows a start under way, or the runtime one started, holds nothing more to act on.
     fn new_session_holds_a_form(&self) -> bool {
         matches!(self.overlay, Some(Overlay::NewSession))
-            && self
-                .new_session
-                .as_ref()
-                .is_some_and(|session| !matches!(session.phase, ProvisionPhase::Ready(_)))
+            && self.new_session().is_some_and(|session| {
+                matches!(
+                    session.phase,
+                    ProvisionPhase::Editing | ProvisionPhase::Failed(_) | ProvisionPhase::Cancelled
+                )
+            })
+    }
+
+    /// The start that operation `id` follows, while it runs or until it is seen.
+    fn start_of(&self, id: &str) -> Option<&Start> {
+        self.starts()
+            .iter()
+            .find(|start| start.operation.as_deref() == Some(id))
     }
 
     /// The active account and its email, or why nothing tied to it can happen now: a start, or
@@ -749,7 +785,7 @@ impl AppState {
     /// A name for a start without one, with the hardware's prefix. A preview remembers it, so
     /// the start that follows gets the name the preview showed.
     fn suggested_name(&mut self, accelerator: Accelerator) -> String {
-        let taken: Vec<String> = self
+        let mut taken: Vec<String> = self
             .sessions
             .runtimes
             .ready()
@@ -760,6 +796,12 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default();
+        // A start under way has its runtime listed under its name only once it has one.
+        taken.extend(
+            self.starts()
+                .iter()
+                .map(|start| start.session.spec.name.clone()),
+        );
         if let Some(name) = self.operations.suggested.get(&accelerator)
             && !taken.contains(name)
         {
@@ -776,24 +818,28 @@ impl AppState {
         email: Option<&'a str>,
         spec: &'a ProvisionSpec,
     ) -> StartPreview<'a> {
-        // The figure the form shows, marked there as an estimate.
-        let (rate, source, measured_at) = match self.measured_rate(spec) {
-            Some((reading, _)) => (reading.cu_per_hour, RateSource::Measured, Some(reading.at)),
-            None => (
-                published_rate(spec.accelerator, spec.high_mem),
-                RateSource::Published,
-                None,
-            ),
-        };
+        // The figures the form shows, marked there as estimates.
+        let (rates, _) = self.expected_rates(spec);
+        let highest = rates
+            .iter()
+            .filter_map(|rate| rate.figure)
+            .max_by(|a, b| a.cu_per_hour().total_cmp(&b.cu_per_hour()));
+        let (rate, source, measured_at) = figure_answer(highest);
+        let estimated_rates = rates
+            .iter()
+            .map(|rate| {
+                let (cu_per_hour, source, measured_at) = figure_answer(rate.figure);
+                RateAnswer {
+                    vram_gib: rate.vram_gib,
+                    cu_per_hour,
+                    source,
+                    measured_at,
+                }
+            })
+            .collect();
         let limit = self.defaults().max_concurrent_sessions.max(1);
-        // Counted as the dialog counts: named runtimes on the active account.
-        let counted: Option<Vec<String>> = self.sessions.runtimes.ready().map(|view| {
-            view.runtimes
-                .iter()
-                .filter(|runtime| runtime.on_active_account)
-                .filter_map(|runtime| runtime.id.name.clone())
-                .collect()
-        });
+        // Counted as the dialog counts.
+        let counted = self.counted_toward_limit();
         StartPreview {
             account: AccountAnswer { id: account, email },
             name: &spec.name,
@@ -804,6 +850,7 @@ impl AppState {
             estimated_rate_cu_per_hour: rate,
             rate_source: source,
             rate_measured_at: measured_at,
+            estimated_rates,
             policy: &spec.guard,
             session_limit: LimitAnswer {
                 limit,
@@ -1566,8 +1613,6 @@ impl AppState {
                 ),
             ));
         }
-        // While its record runs, the provision running is the one it follows: only one runs at
-        // a time, and its end ends the record.
         let name = match &operation.kind {
             Kind::Exec(_) => return self.control_cancel_exec(args, cx),
             Kind::Start { name, .. } => name,
@@ -1604,7 +1649,10 @@ impl AppState {
         }
         let name = name.clone();
         log::info!("control: cancelling operation {}", args.id);
-        self.ops.cancel(Op::Provision);
+        // While its record runs, its start does: the start's end ends the record.
+        if let Some(start) = self.start_of(&args.id).map(|start| start.id) {
+            self.ops.cancel(Op::Provision(start));
+        }
         self.toast_from_command_line(keys::CTL_CANCELLING_TOAST, &[("name", &name)], cx);
         cx.notify();
         self.operation_reply(&args.id)
@@ -1612,7 +1660,11 @@ impl AppState {
 
     /// The extension, or the auto-stop set where there was none, that operation `id` follows
     /// ended with `result`.
-    pub(super) fn operation_extended(&mut self, id: &str, result: Result<&Extension, &Error>) {
+    pub(in crate::state) fn operation_extended(
+        &mut self,
+        id: &str,
+        result: Result<&Extension, &Error>,
+    ) {
         if let (
             Ok(set),
             Some(Operation {
@@ -1630,7 +1682,7 @@ impl AppState {
     }
 
     /// The usage that refresh `id` fetched is back; it waits for a listing begun from now on.
-    pub(super) fn operation_usage_back(&mut self, id: &str) {
+    pub(in crate::state) fn operation_usage_back(&mut self, id: &str) {
         let begun = self.sessions.listings;
         if let Some(Operation {
             kind: Kind::Refresh { listed_after, .. },
@@ -1648,7 +1700,11 @@ impl AppState {
     /// one failed. When none began after it, because what a listing needs (the CLI, a saved
     /// account) went away meanwhile, the refresh fails too: `sessions` still shows what was
     /// there before.
-    pub(super) fn operations_listed(&mut self, listing: Option<u64>, error: Option<&Error>) {
+    pub(in crate::state) fn operations_listed(
+        &mut self,
+        listing: Option<u64>,
+        error: Option<&Error>,
+    ) {
         if self.ops.is_running(Op::Runtimes) {
             return;
         }
@@ -1690,7 +1746,7 @@ impl AppState {
     }
 
     /// The forward that operation `id` opens got `tunnel` as its id.
-    pub(super) fn operation_follows_tunnel(&mut self, id: &str, tunnel: TunnelId) {
+    pub(in crate::state) fn operation_follows_tunnel(&mut self, id: &str, tunnel: TunnelId) {
         if let Some(Operation {
             kind: Kind::Forward {
                 tunnel: followed, ..
@@ -1704,7 +1760,11 @@ impl AppState {
 
     /// Forward `tunnel` reached `state`. Every backend reports a forward's last state before it
     /// stops reporting, so an operation that opens one always ends here.
-    pub(super) fn operation_tunnel_state(&mut self, tunnel: TunnelId, state: &TunnelState) {
+    pub(in crate::state) fn operation_tunnel_state(
+        &mut self,
+        tunnel: TunnelId,
+        state: &TunnelState,
+    ) {
         let opening = self.operations.list.iter().find(|operation| {
             operation.state == OperationState::Running
                 && matches!(operation.kind, Kind::Forward { tunnel: Some(followed), .. } if followed == tunnel)
@@ -1720,18 +1780,18 @@ impl AppState {
     }
 
     /// The provision that operation `id` follows reported `event`.
-    pub(super) fn operation_progress(&mut self, id: &str, event: &ProvisionEvent) {
+    pub(in crate::state) fn operation_progress(&mut self, id: &str, event: &ProvisionEvent) {
         if let Some(Operation {
             kind: Kind::Start { progress, .. },
             ..
         }) = self.operations.find_mut(id)
         {
-            progress.push(event.clone());
+            push_step(progress, event.clone());
         }
     }
 
     /// What operation `id` follows ended with `result`; only a start has an outcome to keep.
-    pub(super) fn operation_ended(
+    pub(in crate::state) fn operation_ended(
         &mut self,
         id: &str,
         result: Result<Option<&ProvisionOutcome>, &Error>,
@@ -1829,7 +1889,9 @@ impl AppState {
             id: &operation.id,
             cancelling: running
                 && match &operation.kind {
-                    Kind::Start { .. } => self.is_cancelling_provision(),
+                    Kind::Start { .. } => self
+                        .start_of(&operation.id)
+                        .is_some_and(|start| self.is_cancelling_start(start.id)),
                     Kind::Exec(exec) => exec.cancelling(),
                     _ => false,
                 },

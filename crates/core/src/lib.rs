@@ -4,6 +4,7 @@
 //! machine-readable ([`error::Error`]); no user-facing prose is produced here.
 
 pub mod accounts;
+pub mod allocations;
 pub mod backend;
 pub mod cli;
 pub mod clock;

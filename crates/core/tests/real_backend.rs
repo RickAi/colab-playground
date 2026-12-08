@@ -184,6 +184,21 @@ impl Fixture {
         std::fs::read_to_string(self.history_path(session)).unwrap_or_default()
     }
 
+    /// `(op, pid)` for every account-helper operation recorded in `helper_calls.jsonl`.
+    fn helper_call_pids(&self) -> Vec<(String, u64)> {
+        std::fs::read_to_string(self.state.join("helper_calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .map(|c| {
+                (
+                    c["op"].as_str().unwrap().to_owned(),
+                    c["pid"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
     /// The arguments of every `cli-sessions` the account helper ran, in order.
     fn cli_lookups(&self) -> Vec<Vec<String>> {
         std::fs::read_to_string(self.state.join("helper_calls.jsonl"))
@@ -482,11 +497,26 @@ fn provision_retries_to_80_gb_and_enforces_entitlement_and_cap() {
     assert!(err.is(ErrorKind::SessionLimitReached));
 }
 
-/// A request Colab never answers fails once (the CLI already retried), and a
+impl Fixture {
+    /// The `COLAB_CLI_ASSIGN_RETRIES` each `colab new` ran with.
+    fn new_retries(&self) -> Vec<Value> {
+        self.calls()
+            .into_iter()
+            .filter(|c| {
+                c["argv"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("new")))
+            })
+            .map(|c| c["assign_retries"].clone())
+            .collect()
+    }
+}
+
+/// A request Colab never answers is one attempt (`colab new` sends it once), and a
 /// cancel kills the waiting `colab new` at once and stops the VM the request
 /// got anyway.
 #[test]
-fn a_request_colab_never_answers_fails_once_and_a_cancel_kills_it() {
+fn a_request_colab_never_answers_is_an_attempt_and_a_cancel_kills_it() {
     let f = fixture();
     f.adopt_alice();
     f.knob("no_answer", json!(["A100"]));
@@ -494,16 +524,8 @@ fn a_request_colab_never_answers_fails_once_and_a_cancel_kills_it() {
     let (tx, _rx) = channel();
     let err = f.b.provision(spec("na"), tx, &nc()).unwrap_err();
     assert!(err.is(ErrorKind::AllocationTimeout), "{err}");
-    let news = f
-        .calls()
-        .iter()
-        .filter(|c| {
-            c["argv"]
-                .as_array()
-                .is_some_and(|a| a.contains(&json!("new")))
-        })
-        .count();
-    assert_eq!(news, 1, "not retried");
+    let attempts = Defaults::default().max_attempts as usize;
+    assert_eq!(f.new_retries(), vec![json!("0"); attempts]);
     assert!(f.assignments("alice").is_empty());
 
     f.knob("no_answer_hangs", json!(true));
@@ -552,6 +574,34 @@ fn a_request_colab_never_answers_fails_once_and_a_cancel_kills_it() {
         "the VM the request got anyway was left: {:?}",
         f.assignments("alice")
     );
+}
+
+/// Colab's "no free machine" answer is recognised in what `colab new` prints, and the same
+/// attempt asks again until a machine is free.
+#[test]
+fn a_request_colab_has_no_machine_for_is_asked_again() {
+    let f = fixture();
+    f.adopt_alice();
+    f.knob("unavailable", json!({"G4": 2}));
+    let (tx, rx) = channel();
+    let out =
+        f.b.provision(
+            ProvisionSpec::new("g4", Accelerator::G4, &Defaults::default()),
+            tx,
+            &nc(),
+        )
+        .unwrap();
+    assert_eq!(out.attempts, 1);
+    let refused: Vec<u32> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            ProvisionEvent::WaitingForCapacity { refused, .. } => Some(refused),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused, [1, 2]);
+    assert_eq!(f.new_retries(), vec![json!("0"); 3]);
+    assert_eq!(f.assignments("alice").len(), 1);
 }
 
 /// Setting an auto-stop after a cancel puts it back on the runtime: the
@@ -2681,6 +2731,28 @@ fn worker_quant_fitting_matches_the_rust_vectors() {
 }
 
 #[test]
+fn notebook_job_worker_passes_its_self_test() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let worker = root.join("../../plugins/notebook-job/worker.py");
+    // Links, parameters and the run log; running cells needs a Jupyter kernel, which CI lacks.
+    let args = vec![
+        "-B".to_owned(),
+        worker.to_string_lossy().into_owned(),
+        "--self-test".to_owned(),
+    ];
+    let env = vec![("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned())];
+    let out = Host::Local
+        .run_program("python3", &args, &env, &nc(), Some(Duration::from_secs(60)))
+        .unwrap();
+    assert!(
+        out.success() && out.stdout.contains("OK"),
+        "{}\n{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+#[test]
 fn probe_uses_configured_colab_path_instead_of_path_binary() {
     let f = fixture();
     let expected = f.cfg.toolchain.clone().unwrap();
@@ -3114,5 +3186,225 @@ fn stopping_code_ends_what_it_started_too() {
         f.b.poll_code(&run, 0, &nc())
             .unwrap_err()
             .is(ErrorKind::CodeFailed)
+    );
+}
+
+#[test]
+fn refresh_usage_skips_assignments_for_accounts_without_live_sessions() {
+    let f = fixture();
+    let alice = f.adopt_alice();
+    let bob = f.add_bob();
+    let assignment_calls = |state: &Path| -> Vec<Vec<String>> {
+        std::fs::read_to_string(state.join("helper_calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|c| c["op"] == "assignments")
+            .map(|c| serde_json::from_value(c["args"].clone()).unwrap())
+            .collect()
+    };
+
+    let before = assignment_calls(&f.state).len();
+    let views = f.b.refresh_usage(&[], &nc()).unwrap();
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| v.ownership_verified));
+    assert_eq!(
+        assignment_calls(&f.state).len(),
+        before,
+        "no live sessions means no assignments lookup"
+    );
+
+    // Provision a session on the active account (bob); alice still has none.
+    f.provision("sess-bob", Accelerator::T4);
+    let before = assignment_calls(&f.state).len();
+    let views = f.b.refresh_usage(&[], &nc()).unwrap();
+    assert!(views.iter().all(|v| v.ownership_verified));
+    let new_calls = &assignment_calls(&f.state)[before..];
+    assert_eq!(new_calls.len(), 1);
+    assert_eq!(new_calls[0], vec![bob.id.as_str().to_owned()]);
+    assert!(!new_calls[0].iter().any(|a| a == alice.id.as_str()));
+}
+
+#[test]
+fn plugin_run_polls_immediately_then_backs_off_to_run_poll_interval() {
+    use colab_playground_core::clock::Clock;
+
+    let mut f = fixture();
+    let clock = Arc::new(ManualClock::fixed());
+    f.cfg.clock = clock.clone();
+    f.cfg.run_poll_interval = Duration::from_secs(10);
+    f.b = RealBackend::new(f.cfg.clone()).unwrap();
+    f.adopt_alice();
+
+    // 5-stage run (6 polls): waits 0 + 250ms + 500ms + 1s + 2s + 4s = 7.75s (vs 53s fixed).
+    let t0 = clock.now();
+    let out = llama_run(&f, None);
+    assert_eq!(
+        clock.now().duration_since(t0).unwrap(),
+        Duration::from_millis(7_750)
+    );
+
+    // Reattaching to a finished run polls immediately with no initial sleep.
+    let runtime = restart_and_find(&mut f, &out.session);
+    let t1 = clock.now();
+    let (tx, _rx) = channel();
+    let again = f.b.reattach_run(&runtime.id, tx, &nc()).unwrap();
+    assert_eq!(again.status.state, RunState::Ready);
+    assert_eq!(clock.now().duration_since(t1).unwrap(), Duration::ZERO);
+}
+
+#[test]
+fn persistent_helper_reuses_worker_recovers_after_crash_and_preserves_parallel_order() {
+    let f = fixture();
+    let tc = f.cfg.toolchain.as_ref().unwrap();
+    let helper = Helper::new(
+        f.cfg.host.clone(),
+        tc.helper_python.clone(),
+        f.cfg.base_env.clone(),
+    );
+
+    // Seed three accounts in the fake keyring and server so multi-account ops exercise the
+    // parallel path and a missing fourth account exercises per-account error isolation.
+    let alice = AccountId::new("alice").unwrap();
+    let bob = AccountId::new("bob").unwrap();
+    let missing = AccountId::new("missing").unwrap();
+    {
+        let kr_path = f.state.join("keyring.json");
+        let mut kr: serde_json::Map<String, Value> =
+            serde_json::from_str(&std::fs::read_to_string(&kr_path).unwrap()).unwrap();
+        kr.insert(
+            "colab-playground\u{0}account:alice".into(),
+            json!(token("alice")),
+        );
+        kr.insert(
+            "colab-playground\u{0}account:bob".into(),
+            json!(token("bob")),
+        );
+        std::fs::write(&kr_path, Value::Object(kr).to_string()).unwrap();
+    }
+
+    // Multiple ops on the same Helper reuse the persistent worker (including stdin secrets).
+    let status = helper.status(&[alice.clone(), bob.clone()], &nc()).unwrap();
+    assert_eq!(status.matches.as_ref(), Some(&alice));
+
+    helper
+        .secret_set("hf_token", "hf_secret_value_1234", &nc())
+        .unwrap();
+    assert_eq!(
+        helper.secret_get("hf_token", &nc()).unwrap().as_deref(),
+        Some("hf_secret_value_1234")
+    );
+
+    // Parallel usage_many and assignments preserve input order and per-account errors.
+    let order = vec![bob.clone(), missing.clone(), alice.clone()];
+    let usage = helper.usage_many(&order, &nc()).unwrap();
+    let usage_ids: Vec<&AccountId> = usage.iter().map(|(id, _)| id).collect();
+    assert_eq!(usage_ids, vec![&bob, &missing, &alice]);
+    assert!(usage[0].1.is_ok());
+    assert!(
+        usage[1]
+            .1
+            .as_ref()
+            .unwrap_err()
+            .is(ErrorKind::AccountNotFound)
+    );
+    assert!(usage[2].1.is_ok());
+
+    let listed = helper.assignments(&order, &nc()).unwrap();
+    let listed_ids: Vec<&AccountId> = listed.iter().map(|(id, _)| id).collect();
+    assert_eq!(listed_ids, vec![&bob, &missing, &alice]);
+    assert!(listed[0].1.is_ok());
+    assert!(
+        listed[1]
+            .1
+            .as_ref()
+            .unwrap_err()
+            .is(ErrorKind::AccountNotFound)
+    );
+    assert!(listed[2].1.is_ok());
+
+    // Duplicate account IDs preserve input length/order without racing on one credential.
+    let dup_usage = helper
+        .usage_many(&[alice.clone(), alice.clone()], &nc())
+        .unwrap();
+    assert_eq!(dup_usage.len(), 2);
+    assert_eq!(dup_usage[0].0, alice);
+    assert_eq!(dup_usage[1].0, alice);
+    assert!(dup_usage[0].1.is_ok());
+    assert!(dup_usage[1].1.is_ok());
+    let dup_listed = helper
+        .assignments(&[alice.clone(), alice.clone()], &nc())
+        .unwrap();
+    assert_eq!(dup_listed.len(), 2);
+    assert!(dup_listed[0].1.is_ok());
+    assert!(dup_listed[1].1.is_ok());
+
+    // All seven operations above must have reused the same persistent worker process.
+    let pids_before_crash = f.helper_call_pids();
+    assert_eq!(pids_before_crash.len(), 7);
+    let initial_pid = pids_before_crash[0].1;
+    assert!(
+        pids_before_crash.iter().all(|(_, pid)| *pid == initial_pid),
+        "expected persistent helper reuse (one PID), got {pids_before_crash:?}"
+    );
+
+    // Crashing the worker via `helper_fails` surfaces the error and respawns cleanly next call.
+    f.knob("helper_fails", json!(["status"]));
+    let err = helper
+        .status(std::slice::from_ref(&alice), &nc())
+        .unwrap_err();
+    assert!(err.is(ErrorKind::Other));
+
+    f.knob("helper_fails", json!([]));
+    let recovered = helper.status(&[alice.clone(), bob.clone()], &nc()).unwrap();
+    assert_eq!(recovered.matches.as_ref(), Some(&alice));
+    let post_crash_pid = f.helper_call_pids().last().unwrap().1;
+    assert_ne!(
+        post_crash_pid, initial_pid,
+        "expected a fresh worker PID after crash"
+    );
+
+    // Keyring failures drop the worker so subsequent retries re-discover backends cleanly.
+    f.knob("keyring_locked", json!(true));
+    assert!(
+        helper
+            .status(std::slice::from_ref(&alice), &nc())
+            .unwrap_err()
+            .is(ErrorKind::KeyringUnavailable)
+    );
+    f.knob("keyring_locked", json!(false));
+    assert_eq!(
+        helper
+            .status(std::slice::from_ref(&alice), &nc())
+            .unwrap()
+            .matches,
+        Some(alice.clone())
+    );
+    let post_keyring_pid = f.helper_call_pids().last().unwrap().1;
+    assert_ne!(
+        post_keyring_pid, post_crash_pid,
+        "expected a fresh worker PID after KeyringUnavailable"
+    );
+
+    // Cancellation before a call returns Cancelled without breaking subsequent calls.
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert!(
+        helper
+            .status(std::slice::from_ref(&alice), &cancelled)
+            .unwrap_err()
+            .is(ErrorKind::Cancelled)
+    );
+    assert_eq!(
+        helper
+            .status(std::slice::from_ref(&alice), &nc())
+            .unwrap()
+            .matches,
+        Some(alice)
+    );
+    assert_eq!(
+        f.helper_call_pids().last().unwrap().1,
+        post_keyring_pid,
+        "pre-cancelled call should not discard the live worker"
     );
 }

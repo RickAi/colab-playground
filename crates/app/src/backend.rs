@@ -29,14 +29,6 @@ pub const BACKEND_ENV: &str = "COLAB_PLAYGROUND_BACKEND";
 #[cfg(feature = "mock")]
 pub const MOCK_STEP_DELAY: Duration = Duration::from_millis(600);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BackendKind {
-    /// Deterministic simulation; never touches WSL, the `colab` CLI or a Google account.
-    Mock,
-    /// The real `colab` CLI through the core crate's `Host`.
-    Real,
-}
-
 /// What an executable can run and starts on, as plain values so tests can try every kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Build {
@@ -116,52 +108,43 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
-impl BackendKind {
-    /// Debug builds default to mock, release builds to real (a hard safety rule in
-    /// `docs/DESIGN.md`).
-    pub fn build_default(build: Build) -> Result<Self, BackendError> {
-        match (build.debug, build.mock) {
-            (false, _) => Ok(BackendKind::Real),
-            (true, true) => Ok(BackendKind::Mock),
-            (true, false) => Err(BackendError::NoDefault),
-        }
+/// Debug builds default to mock, release builds to real (a hard safety rule in
+/// `docs/DESIGN.md`).
+pub fn default_flavor(build: Build) -> Result<Flavor, BackendError> {
+    match (build.debug, build.mock) {
+        (false, _) => Ok(Flavor::Real),
+        (true, true) => Ok(Flavor::Mock),
+        (true, false) => Err(BackendError::NoDefault),
     }
+}
 
-    pub fn flavor(self) -> Flavor {
-        match self {
-            BackendKind::Mock => Flavor::Mock,
-            BackendKind::Real => Flavor::Real,
-        }
-    }
-
-    /// A `--mock`/`--real` flag wins over `env` (the value of [`BACKEND_ENV`]), which wins over
-    /// [`Self::build_default`]. Other arguments are ignored. Pure, so tests never touch the
-    /// process environment.
-    pub fn resolve<S: AsRef<str>>(
-        args: &[S],
-        env: Option<&str>,
-        build: Build,
-    ) -> Result<Self, BackendError> {
-        let mock = args.iter().any(|arg| arg.as_ref() == "--mock");
-        let real = args.iter().any(|arg| arg.as_ref() == "--real");
-        let asked = match (mock, real) {
-            (true, true) if build.mock => return Err(BackendError::ConflictingFlags),
-            (true, _) => "--mock".to_owned(),
-            (false, true) => return Ok(BackendKind::Real),
-            (false, false) => match env.map(str::trim) {
-                None | Some("") => return Self::build_default(build),
-                Some(value) if value.eq_ignore_ascii_case("real") => return Ok(BackendKind::Real),
-                Some(value) if value.eq_ignore_ascii_case("mock") => {
-                    format!("{BACKEND_ENV}={value}")
-                }
-                Some(value) => return Err(BackendError::InvalidEnv(value.to_owned())),
-            },
-        };
-        if build.mock {
-            Ok(BackendKind::Mock)
-        } else {
-            Err(BackendError::NoDemoData(asked))
-        }
+/// A `--mock`/`--real` flag wins over `env` (the value of [`BACKEND_ENV`]), which wins over
+/// [`default_flavor`]. Other arguments are ignored. Pure, so tests never touch the process
+/// environment.
+pub fn resolve_flavor<S: AsRef<str>>(
+    args: &[S],
+    env: Option<&str>,
+    build: Build,
+) -> Result<Flavor, BackendError> {
+    let mock = args.iter().any(|arg| arg.as_ref() == "--mock");
+    let real = args.iter().any(|arg| arg.as_ref() == "--real");
+    let asked = match (mock, real) {
+        (true, true) if build.mock => return Err(BackendError::ConflictingFlags),
+        (true, _) => "--mock".to_owned(),
+        (false, true) => return Ok(Flavor::Real),
+        (false, false) => match env.map(str::trim) {
+            None | Some("") => return default_flavor(build),
+            Some(value) if value.eq_ignore_ascii_case("real") => return Ok(Flavor::Real),
+            Some(value) if value.eq_ignore_ascii_case("mock") => {
+                format!("{BACKEND_ENV}={value}")
+            }
+            Some(value) => return Err(BackendError::InvalidEnv(value.to_owned())),
+        },
+    };
+    if build.mock {
+        Ok(Flavor::Mock)
+    } else {
+        Err(BackendError::NoDemoData(asked))
     }
 }
 
@@ -205,6 +188,10 @@ const FAILURES: &[(&str, Inject)] = &[
     }),
     ("no-answer", |f| {
         f.allocation_hangs = vec![Accelerator::A100]
+    }),
+    ("no-capacity", |f| {
+        f.unavailable = vec![Accelerator::A100, Accelerator::G4];
+        f.unavailable_requests = 3;
     }),
     ("ssh-busy", |f| f.ssh_busy_attempts = 1),
     ("plugin-fails", |f| {
@@ -319,11 +306,11 @@ pub fn check_args<S: AsRef<str>>(args: &[S]) -> Result<(), BackendError> {
 /// The backend the command line (and `env`, the value of [`BACKEND_ENV`]) asks `build` for,
 /// after checking every argument. Simulation flags without the simulation are an error, and so
 /// is any way of asking for demo data in a build without it.
-pub fn kind_from_args<S: AsRef<str>>(
+pub fn flavor_from_args<S: AsRef<str>>(
     args: &[S],
     env: Option<&str>,
     build: Build,
-) -> Result<BackendKind, BackendError> {
+) -> Result<Flavor, BackendError> {
     check_args(args)?;
     let demo_flag = VALUE_FLAGS
         .into_iter()
@@ -331,9 +318,9 @@ pub fn kind_from_args<S: AsRef<str>>(
     if let (Some(flag), false) = (demo_flag, build.mock) {
         return Err(BackendError::NoDemoData(flag.to_owned()));
     }
-    match (BackendKind::resolve(args, env, build)?, demo_flag) {
-        (BackendKind::Real, Some(flag)) => Err(BackendError::MockFlagWithoutMock(flag)),
-        (kind, _) => Ok(kind),
+    match (resolve_flavor(args, env, build)?, demo_flag) {
+        (Flavor::Real, Some(flag)) => Err(BackendError::MockFlagWithoutMock(flag)),
+        (flavor, _) => Ok(flavor),
     }
 }
 
@@ -343,7 +330,7 @@ pub fn kind_from_args<S: AsRef<str>>(
 #[derive(Clone, Debug, PartialEq)]
 pub enum Launch {
     #[cfg(feature = "mock")]
-    Mock(MockFlags),
+    Mock(Box<MockFlags>),
     Real,
 }
 
@@ -359,23 +346,23 @@ impl Launch {
     pub fn into_source(self) -> BackendSource {
         match self {
             #[cfg(feature = "mock")]
-            Launch::Mock(flags) => BackendSource::interactive_mock(flags),
+            Launch::Mock(flags) => BackendSource::interactive_mock(*flags),
             Launch::Real => BackendSource::Real,
         }
     }
 }
 
-/// [`kind_from_args`] for this executable, with the simulation's flags read when it is chosen.
+/// [`flavor_from_args`] for this executable, with the simulation's flags read when it is chosen.
 pub fn launch_from_args<S: AsRef<str>>(
     args: &[S],
     env: Option<&str>,
 ) -> Result<Launch, BackendError> {
-    match kind_from_args(args, env, Build::CURRENT)? {
-        BackendKind::Real => Ok(Launch::Real),
+    match flavor_from_args(args, env, Build::CURRENT)? {
+        Flavor::Real => Ok(Launch::Real),
         #[cfg(feature = "mock")]
-        BackendKind::Mock => Ok(Launch::Mock(MockFlags::parse(args)?)),
+        Flavor::Mock => Ok(Launch::Mock(Box::new(MockFlags::parse(args)?))),
         #[cfg(not(feature = "mock"))]
-        BackendKind::Mock => unreachable!("kind_from_args refuses demo data in a build without it"),
+        Flavor::Mock => unreachable!("flavor_from_args refuses demo data in a build without it"),
     }
 }
 
@@ -460,7 +447,10 @@ pub fn shows_demo_badge(flavor: Flavor) -> bool {
 mod tests {
     use colab_playground_core::backend::BackendKind as Flavor;
 
-    use super::{BackendError, BackendKind, Build, check_args, kind_from_args, shows_demo_badge};
+    use super::{
+        BackendError, Build, check_args, default_flavor, flavor_from_args, resolve_flavor,
+        shows_demo_badge,
+    };
 
     const DEBUG: Build = Build {
         mock: true,
@@ -482,43 +472,34 @@ mod tests {
     #[test]
     fn flags_win_over_env_and_env_over_the_build_default() {
         let none: [&str; 0] = [];
+        assert_eq!(resolve_flavor(&none, None, DEBUG), Ok(Flavor::Mock));
+        assert_eq!(resolve_flavor(&none, Some(""), RELEASE), Ok(Flavor::Real));
+        assert_eq!(resolve_flavor(&none, Some("real"), DEBUG), Ok(Flavor::Real));
         assert_eq!(
-            BackendKind::resolve(&none, None, DEBUG),
-            Ok(BackendKind::Mock)
+            resolve_flavor(&none, Some(" MOCK "), RELEASE),
+            Ok(Flavor::Mock)
         );
         assert_eq!(
-            BackendKind::resolve(&none, Some(""), RELEASE),
-            Ok(BackendKind::Real)
+            resolve_flavor(&["--mock"], Some("real"), RELEASE),
+            Ok(Flavor::Mock)
         );
         assert_eq!(
-            BackendKind::resolve(&none, Some("real"), DEBUG),
-            Ok(BackendKind::Real)
+            resolve_flavor(&["--real"], Some("mock"), DEBUG),
+            Ok(Flavor::Real)
         );
         assert_eq!(
-            BackendKind::resolve(&none, Some(" MOCK "), RELEASE),
-            Ok(BackendKind::Mock)
-        );
-        assert_eq!(
-            BackendKind::resolve(&["--mock"], Some("real"), RELEASE),
-            Ok(BackendKind::Mock)
-        );
-        assert_eq!(
-            BackendKind::resolve(&["--real"], Some("mock"), DEBUG),
-            Ok(BackendKind::Real)
-        );
-        assert_eq!(
-            BackendKind::resolve(&["--mock-scenario", "single", "--mock"], None, DEBUG),
-            Ok(BackendKind::Mock)
+            resolve_flavor(&["--mock-scenario", "single", "--mock"], None, DEBUG),
+            Ok(Flavor::Mock)
         );
     }
 
     #[test]
     fn debug_builds_default_to_mock_and_release_builds_to_real() {
-        assert_eq!(BackendKind::build_default(DEBUG), Ok(BackendKind::Mock));
-        assert_eq!(BackendKind::build_default(RELEASE), Ok(BackendKind::Real));
-        assert_eq!(BackendKind::build_default(DOWNLOAD), Ok(BackendKind::Real));
+        assert_eq!(default_flavor(DEBUG), Ok(Flavor::Mock));
+        assert_eq!(default_flavor(RELEASE), Ok(Flavor::Real));
+        assert_eq!(default_flavor(DOWNLOAD), Ok(Flavor::Real));
         assert_eq!(
-            BackendKind::build_default(DEBUG_WITHOUT_MOCK),
+            default_flavor(DEBUG_WITHOUT_MOCK),
             Err(BackendError::NoDefault),
             "without demo data a debug build has no safe default"
         );
@@ -527,41 +508,41 @@ mod tests {
     #[test]
     fn a_build_without_demo_data_refuses_it_instead_of_starting_the_real_backend() {
         let none: [&str; 0] = [];
-        assert_eq!(kind_from_args(&none, None, DOWNLOAD), Ok(BackendKind::Real));
+        assert_eq!(flavor_from_args(&none, None, DOWNLOAD), Ok(Flavor::Real));
         assert_eq!(
-            kind_from_args(&["--mock"], None, DOWNLOAD),
+            flavor_from_args(&["--mock"], None, DOWNLOAD),
             Err(BackendError::NoDemoData("--mock".into()))
         );
         assert_eq!(
-            kind_from_args(&["--mock", "--real"], None, DOWNLOAD),
+            flavor_from_args(&["--mock", "--real"], None, DOWNLOAD),
             Err(BackendError::NoDemoData("--mock".into())),
             "not a conflict with a flag the build does not have"
         );
         assert_eq!(
-            kind_from_args(&none, Some("mock"), DOWNLOAD),
+            flavor_from_args(&none, Some("mock"), DOWNLOAD),
             Err(BackendError::NoDemoData(
                 "COLAB_PLAYGROUND_BACKEND=mock".into()
             ))
         );
         assert_eq!(
-            kind_from_args(&["--real", "--mock-scenario", "single"], None, DOWNLOAD),
+            flavor_from_args(&["--real", "--mock-scenario", "single"], None, DOWNLOAD),
             Err(BackendError::NoDemoData("--mock-scenario".into())),
             "not the advice to add --mock"
         );
         assert_eq!(
-            kind_from_args(&["--mock-fail=keyring"], None, DEBUG_WITHOUT_MOCK),
+            flavor_from_args(&["--mock-fail=keyring"], None, DEBUG_WITHOUT_MOCK),
             Err(BackendError::NoDemoData("--mock-fail".into()))
         );
         assert_eq!(
-            kind_from_args(&none, None, DEBUG_WITHOUT_MOCK),
+            flavor_from_args(&none, None, DEBUG_WITHOUT_MOCK),
             Err(BackendError::NoDefault)
         );
         assert_eq!(
-            kind_from_args(&none, Some("real"), DEBUG_WITHOUT_MOCK),
-            Ok(BackendKind::Real)
+            flavor_from_args(&none, Some("real"), DEBUG_WITHOUT_MOCK),
+            Ok(Flavor::Real)
         );
         assert_eq!(
-            kind_from_args(&["--mok"], None, DOWNLOAD),
+            flavor_from_args(&["--mok"], None, DOWNLOAD),
             Err(BackendError::UnknownArgument("--mok".into()))
         );
     }
@@ -598,31 +579,28 @@ mod tests {
 
         // Simulation flags without the simulation would start the real backend.
         assert_eq!(
-            kind_from_args(&["--mock-scenario", "single"], Some("real"), DEBUG),
+            flavor_from_args(&["--mock-scenario", "single"], Some("real"), DEBUG),
             Err(BackendError::MockFlagWithoutMock("--mock-scenario"))
         );
         assert_eq!(
-            kind_from_args(&["--mock-scenario", "single"], None, RELEASE),
+            flavor_from_args(&["--mock-scenario", "single"], None, RELEASE),
             Err(BackendError::MockFlagWithoutMock("--mock-scenario"))
         );
         assert_eq!(
-            kind_from_args(&["--mock-scenario", "single"], Some("mock"), RELEASE),
-            Ok(BackendKind::Mock)
+            flavor_from_args(&["--mock-scenario", "single"], Some("mock"), RELEASE),
+            Ok(Flavor::Mock)
         );
-        assert_eq!(
-            kind_from_args(&["--real"], None, DEBUG),
-            Ok(BackendKind::Real)
-        );
+        assert_eq!(flavor_from_args(&["--real"], None, DEBUG), Ok(Flavor::Real));
     }
 
     #[test]
     fn conflicting_flags_and_unknown_env_values_fail() {
         assert_eq!(
-            BackendKind::resolve(&["--mock", "--real"], None, DEBUG),
+            resolve_flavor(&["--mock", "--real"], None, DEBUG),
             Err(BackendError::ConflictingFlags)
         );
         assert_eq!(
-            BackendKind::resolve(&[] as &[&str], Some("fake"), DOWNLOAD),
+            resolve_flavor(&[] as &[&str], Some("fake"), DOWNLOAD),
             Err(BackendError::InvalidEnv("fake".into()))
         );
     }

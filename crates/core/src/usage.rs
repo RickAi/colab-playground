@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::clock::serde_secs;
 use crate::defaults::Defaults;
 use crate::error::Error;
-use crate::sessions::Accelerator;
+use crate::provision::ProvisionSpec;
+use crate::sessions::{Accelerator, HardwareRate};
 /// Default capacity of [`BalanceHistory`] (one hour at 30 s).
 pub const HISTORY_CAPACITY: usize = 120;
 
@@ -60,28 +61,94 @@ impl Usage {
 /// What users who measured this hardware published as its burn rate (CU/h),
 /// for hardware the app has not measured itself. Colab publishes no rates and
 /// changes them, so this is only where the figure starts: a reading of the
-/// app's own replaces it ([`Usage::sole_session`]).
+/// app's own replaces it ([`Usage::sole_session`]). `vram_gib` is the card's
+/// size where the accelerator comes in several ([`HardwareRate::vram_gib`]).
 ///
 /// From the table measured at
 /// <https://mcp-tool-shop-org.github.io/rnd/handbook/colab-golden-path/>; the
 /// TPUs from <https://note.com/okakutech/n/nfb368939d8d4>, the high-RAM T4 and
-/// the H100 from <https://www.gkbrk.com/google-colab>. The G4 and the H100
-/// were published for one machine shape, which stands for both.
-pub fn published_rate(accelerator: Accelerator, high_mem: bool) -> f64 {
+/// the H100 from <https://www.gkbrk.com/google-colab>. Both tables have an
+/// A100 of 40 GB on the standard machine shape and one of 80 GB on the
+/// high-RAM shape, and no other pairing: for the other two there is no figure.
+/// The A100 and G4 rates rose since (`docs/COLAB_NOTES.md`, Billing), so theirs
+/// are newer readings: the 40 GB A100 as users reported it on Reddit
+/// (2026-12-03); the 80 GB one as it burned alone on this project's account
+/// (2026-12-05), in line with the 13.1 an A100 burned in
+/// <https://github.com/googlecolab/colabtools/issues/6379>; the G4 from that
+/// issue too.
+pub fn published_rate(
+    accelerator: Accelerator,
+    high_mem: bool,
+    vram_gib: Option<u32>,
+) -> Option<f64> {
     let high_mem = high_mem && accelerator.supports_high_mem();
-    match (accelerator, high_mem) {
-        (Accelerator::None, false) => 0.08,
-        (Accelerator::None, true) => 0.26,
-        (Accelerator::T4, false) => 1.07,
-        (Accelerator::T4, true) => 1.41,
-        (Accelerator::L4, _) => 1.54,
-        (Accelerator::G4, _) => 8.90,
-        (Accelerator::A100, false) => 5.30,
-        (Accelerator::A100, true) => 6.77,
-        (Accelerator::H100, _) => 18.05,
-        (Accelerator::TpuV5e1, _) => 2.92,
-        (Accelerator::TpuV6e1, _) => 4.08,
+    let rate = match (accelerator, high_mem, vram_gib) {
+        (Accelerator::None, false, _) => 0.08,
+        (Accelerator::None, true, _) => 0.26,
+        (Accelerator::T4, false, _) => 1.07,
+        (Accelerator::T4, true, _) => 1.41,
+        (Accelerator::L4, ..) => 1.54,
+        (Accelerator::G4, ..) => 11.20,
+        (Accelerator::A100, false, Some(40)) => 9.59,
+        (Accelerator::A100, true, Some(80)) => 13.10,
+        (Accelerator::A100, ..) => return None,
+        (Accelerator::H100, ..) => 18.05,
+        (Accelerator::TpuV5e1, ..) => 2.92,
+        (Accelerator::TpuV6e1, ..) => 4.08,
+    };
+    Some(rate)
+}
+
+/// Where a burn rate expected before a runtime runs comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RateFigure {
+    /// The app measured it on a runtime with the same hardware.
+    Measured(RateReading),
+    /// Other users published it ([`published_rate`]).
+    Published(f64),
+}
+
+impl RateFigure {
+    pub fn cu_per_hour(self) -> f64 {
+        match self {
+            RateFigure::Measured(reading) => reading.cu_per_hour,
+            RateFigure::Published(rate) => rate,
+        }
     }
+}
+
+/// What a runtime is expected to burn on one card it can get.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExpectedRate {
+    /// The card's size where the accelerator comes in several ([`HardwareRate::vram_gib`]).
+    pub vram_gib: Option<u32>,
+    /// `None` while the app has not measured it and nobody published it.
+    pub figure: Option<RateFigure>,
+}
+
+/// What a runtime started with `spec` is expected to burn: one figure for each card size it
+/// can end up with ([`ProvisionSpec::possible_vram_gib`]), or one for hardware that comes in a
+/// single size. `measured` is what the app measured ([`crate::sessions::Ledger::measured_rates`]).
+pub fn expected_rates(spec: &ProvisionSpec, measured: &[HardwareRate]) -> Vec<ExpectedRate> {
+    let sizes: Vec<Option<u32>> = match spec.accelerator.vram_choices_gib() {
+        [_, _, ..] => spec.possible_vram_gib().into_iter().map(Some).collect(),
+        _ => vec![None],
+    };
+    sizes
+        .into_iter()
+        .map(|vram_gib| {
+            let reading = measured
+                .iter()
+                .find(|r| r.matches(spec.accelerator, spec.high_mem) && r.vram_gib == vram_gib)
+                .map(|r| r.reading);
+            let figure = match reading {
+                Some(reading) => Some(RateFigure::Measured(reading)),
+                None => published_rate(spec.accelerator, spec.high_mem, vram_gib)
+                    .map(RateFigure::Published),
+            };
+            ExpectedRate { vram_gib, figure }
+        })
+        .collect()
 }
 
 /// A burn rate Colab reported, and when.
@@ -566,13 +633,85 @@ mod tests {
     }
 
     #[test]
-    fn published_rates_follow_the_machine_shape() {
-        assert_eq!(published_rate(Accelerator::A100, false), 5.30);
-        assert_eq!(published_rate(Accelerator::A100, true), 6.77);
+    fn published_rates_follow_the_machine_shape_and_the_card() {
+        assert_eq!(published_rate(Accelerator::T4, false, None), Some(1.07));
+        assert_eq!(published_rate(Accelerator::T4, true, None), Some(1.41));
         // An L4 has one machine shape, so the high-RAM option changes nothing.
         assert_eq!(
-            published_rate(Accelerator::L4, true),
-            published_rate(Accelerator::L4, false)
+            published_rate(Accelerator::L4, true, None),
+            published_rate(Accelerator::L4, false, None)
+        );
+        // Published: a 40 GB A100 on the standard shape and an 80 GB one on the high-RAM shape.
+        assert_eq!(
+            published_rate(Accelerator::A100, false, Some(40)),
+            Some(9.59)
+        );
+        assert_eq!(
+            published_rate(Accelerator::A100, true, Some(80)),
+            Some(13.10)
+        );
+        assert_eq!(published_rate(Accelerator::A100, false, Some(80)), None);
+        assert_eq!(published_rate(Accelerator::A100, true, Some(40)), None);
+    }
+
+    #[test]
+    fn expected_rates_give_one_figure_per_card_a_runtime_can_get() {
+        use crate::provision::OnExhausted;
+        let spec = |accelerator, high_mem, min_vram_mib| ProvisionSpec {
+            high_mem,
+            min_vram_mib,
+            ..ProvisionSpec::new("s", accelerator, &Defaults::default())
+        };
+        let measured = |high_mem, vram_gib, cu_per_hour| HardwareRate {
+            accelerator: Accelerator::A100,
+            high_mem,
+            vram_gib,
+            reading: RateReading {
+                cu_per_hour,
+                at: t(0),
+            },
+        };
+        let cards = |spec: &ProvisionSpec, rates: &[HardwareRate]| {
+            expected_rates(spec, rates)
+                .into_iter()
+                .map(|e| (e.vram_gib, e.figure.map(RateFigure::cu_per_hour)))
+                .collect::<Vec<_>>()
+        };
+
+        // Hardware that comes in one size has one figure, as before.
+        assert_eq!(
+            cards(&spec(Accelerator::T4, false, None), &[]),
+            [(None, Some(1.07))]
+        );
+        // An A100 can be either card; nobody published the other pairing of each shape.
+        let standard = spec(Accelerator::A100, false, None);
+        assert_eq!(
+            cards(&standard, &[]),
+            [(Some(40), Some(9.59)), (Some(80), None)]
+        );
+        assert_eq!(
+            cards(&spec(Accelerator::A100, true, None), &[]),
+            [(Some(40), None), (Some(80), Some(13.10))]
+        );
+        // A measurement counts for its own card and machine shape only.
+        let big = measured(false, Some(80), 6.1);
+        let big_high_ram = measured(true, Some(80), 7.9);
+        let rates = expected_rates(&standard, &[big_high_ram, big]);
+        assert_eq!(rates[0].figure, Some(RateFigure::Published(9.59)));
+        assert_eq!(rates[1].figure, Some(RateFigure::Measured(big.reading)));
+
+        // A minimum that only the 80 GB card meets leaves that card, unless the last attempt
+        // keeps a smaller one; a minimum no card meets leaves them all.
+        let at_least_70 = spec(Accelerator::A100, false, Some(70_000));
+        assert_eq!(cards(&at_least_70, &[big]), [(Some(80), Some(6.1))]);
+        let keep_last = ProvisionSpec {
+            on_exhausted: OnExhausted::KeepLast,
+            ..at_least_70
+        };
+        assert_eq!(cards(&keep_last, &[big]).len(), 2);
+        assert_eq!(
+            cards(&spec(Accelerator::A100, false, Some(200_000)), &[]).len(),
+            2
         );
     }
 

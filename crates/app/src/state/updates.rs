@@ -335,7 +335,7 @@ impl AppState {
     /// Why installing must wait, if it must: a restart would cut off a runtime being started,
     /// a deployment, a sign-in or the CLI's installation.
     pub fn update_block(&self) -> Option<&'static str> {
-        if self.ops.is_running(Op::Provision) {
+        if self.is_provisioning() {
             Some(keys::UPDATE_BLOCKED_PROVISION)
         } else if self.ops.is_running(Op::PluginRun) {
             Some(keys::UPDATE_BLOCKED_RUN)

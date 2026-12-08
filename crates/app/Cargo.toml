@@ -55,22 +55,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sys-locale = "0.3"
 url = "2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray"] }
-objc2-app-kit = { version = "0.3", features = [
-    "NSApplication",
-    "NSButton",
-    "NSControl",
-    "NSImage",
-    "NSMenu",
-    "NSMenuItem",
-    "NSResponder",
-    "NSStatusBar",
-    "NSStatusBarButton",
-    "NSStatusItem",
-    "NSWindow",
-] }
+[target.'cfg(target_os = "linux")'.dependencies]
+# Asks the session bus whether a tray shows the tray icon. Already built for Ely's tray, with
+# these features.
+zbus = { version = "5", default-features = false, features = ["async-io"] }
 
 [dev-dependencies]
 ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components", rev = "c01a140e95deef8437c85aafd3617acfd798d58e", features = ["test-support"] }

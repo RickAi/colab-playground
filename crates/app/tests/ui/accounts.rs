@@ -6,6 +6,7 @@ use colab_playground::{
     route::Route,
     state::{AccountDialog, AddPhase, Load, RemoveBlock, SignInStatus, sign_in_status},
     ui::{
+        dialogs::SWITCH_COLAB_MAY_END_SELECTOR,
         pages::accounts::{ADD_SELECTOR, remove_selector, row_selector, switch_selector},
         sidebar::ACCOUNT_SLOT_SELECTOR,
     },
@@ -195,6 +196,10 @@ fn switching_shows_what_keeps_running_then_switches(cx: &mut TestAppContext) {
     assert_eq!(running.len(), 2, "{running:?}");
     assert!(running.contains(&"a100-7f3a".to_owned()));
     assert!(app.shown("switch-impact"), "the dialog lists them");
+    assert!(
+        app.shown(SWITCH_COLAB_MAY_END_SELECTOR),
+        "and says that Colab may end them"
+    );
     assert_eq!(
         active_email(&mut app).as_deref(),
         Some("ada@example.com"),

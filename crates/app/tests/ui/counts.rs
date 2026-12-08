@@ -9,7 +9,8 @@ use colab_playground::{
     state::{AccountDialog, Load},
     ui::{
         dialogs::{
-            SWITCH_NOTHING_SELECTOR, SWITCH_UNMANAGED_UNKNOWN_SELECTOR, switch_session_selector,
+            SWITCH_COLAB_MAY_END_SELECTOR, SWITCH_NOTHING_SELECTOR,
+            SWITCH_UNMANAGED_UNKNOWN_SELECTOR, switch_session_selector,
         },
         pages::{
             accounts::{ADD_SELECTOR, switch_selector},
@@ -21,7 +22,7 @@ use colab_playground::{
 use colab_playground_core::mock::{MockAccount, MockFailures, MockScenario};
 use gpui::TestAppContext;
 
-use crate::support::{Options, TestApp};
+use crate::support::{Options, TestApp, on_sessions};
 
 const LISTING_FAILED: &str = "error-sessions";
 
@@ -39,11 +40,6 @@ fn two_accounts_nothing_running() -> MockScenario {
         ],
         runtimes: vec![],
     }
-}
-
-fn on_sessions(app: &mut TestApp<'_>) {
-    app.click(Route::Sessions.nav_selector());
-    assert_eq!(app.route(), Route::Sessions);
 }
 
 /// Opens the switch dialog from ada (active) to lin; how many unmanaged runtimes it was
@@ -195,6 +191,10 @@ fn switching_away_from_an_idle_account_says_nothing_is_running(cx: &mut TestAppC
     assert_eq!(ask_to_switch(&mut app), Some(0));
     assert!(app.shown(SWITCH_NOTHING_SELECTOR));
     assert!(!app.shown(SWITCH_UNMANAGED_UNKNOWN_SELECTOR));
+    assert!(
+        !app.shown(SWITCH_COLAB_MAY_END_SELECTOR),
+        "nothing is left running for Colab to end"
+    );
 }
 
 #[gpui::test]
@@ -216,6 +216,10 @@ fn switching_never_says_nothing_is_running_when_the_runtimes_are_unknown(cx: &mu
     assert!(
         !app.shown(SWITCH_NOTHING_SELECTOR),
         "not \"Nothing is running\""
+    );
+    assert!(
+        !app.shown(SWITCH_COLAB_MAY_END_SELECTOR),
+        "nor \"Colab may end any of them\", with none listed"
     );
 
     app.click("switch-confirm");

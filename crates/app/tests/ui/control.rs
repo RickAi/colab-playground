@@ -22,6 +22,7 @@ use colab_playground::{
             UPDATE_NOTICE_INSTALL,
             sessions::{
                 NEW_SESSION_SELECTOR, PROVISIONING_SELECTOR, extend_selector, runtime_selector,
+                start_selector,
             },
             settings::{CONTROL_CHANGES_SELECTOR, CONTROL_SELECTOR},
         },
@@ -38,10 +39,11 @@ use gpui::TestAppContext;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::support::{ConfigDir, Launch, Options, TestApp};
+use crate::support::{ConfigDir, Launch, Options, TestApp, on_sessions};
 
-const ALLOWED: &str = r#"{ "allow_cli_control": true }"#;
-const CHANGES_ALLOWED: &str = r#"{ "allow_cli_control": true, "allow_cli_changes": true }"#;
+pub(crate) const ALLOWED: &str = r#"{ "allow_cli_control": true }"#;
+pub(crate) const CHANGES_ALLOWED: &str =
+    r#"{ "allow_cli_control": true, "allow_cli_changes": true }"#;
 /// The demo's active account already has two named runtimes, the default limit.
 const CHANGES_ALLOWED_ROOMY: &str = r#"{
     "allow_cli_control": true,
@@ -63,18 +65,18 @@ fn changes_allowed(settings: &str, scenario: MockScenario) -> Options {
     }
 }
 
-fn ask(app: &mut TestApp<'_>, command: Command) -> Response {
+pub(crate) fn ask(app: &mut TestApp<'_>, command: Command) -> Response {
     let state = app.state.clone();
     app.cx.update(|_, cx| control::answer(command, &state, cx))
 }
 
-fn data(response: Response) -> Value {
+pub(crate) fn data(response: Response) -> Value {
     assert!(response.ok, "{response:?}");
     assert_eq!(response.backend, Some(Flavor::Mock));
     response.data.expect("data")
 }
 
-fn refusal(response: Response) -> Code {
+pub(crate) fn refusal(response: Response) -> Code {
     assert!(!response.ok, "{response:?}");
     assert_eq!(response.backend, Some(Flavor::Mock));
     assert!(
@@ -109,16 +111,16 @@ fn stop(runtime: &str, account: Option<&str>, yes: bool) -> Command {
     })
 }
 
-fn operation(id: &str) -> Command {
+pub(crate) fn operation(id: &str) -> Command {
     Command::Operation(OperationArgs { id: id.into() })
 }
 
-fn cancel(id: &str, yes: bool) -> Command {
+pub(crate) fn cancel(id: &str, yes: bool) -> Command {
     Command::Cancel(CancelArgs { id: id.into(), yes })
 }
 
 /// The operation in an answer, and its id.
-fn followed(response: Response) -> (Value, String) {
+pub(crate) fn followed(response: Response) -> (Value, String) {
     let operation = data(response)["operation"].clone();
     let id = operation["id"].as_str().expect("an id").to_owned();
     (operation, id)
@@ -138,12 +140,7 @@ fn listed_names(app: &mut TestApp<'_>) -> Vec<String> {
         .collect()
 }
 
-fn on_sessions(app: &mut TestApp<'_>) {
-    app.click(Route::Sessions.nav_selector());
-    assert_eq!(app.route(), Route::Sessions);
-}
-
-fn toast_text(app: &mut TestApp<'_>, key: &str, name: &str) -> gpui::SharedString {
+pub(crate) fn toast_text(app: &mut TestApp<'_>, key: &str, name: &str) -> gpui::SharedString {
     app.cx
         .update(|_, cx| i18n::tr_args(cx, key, &[("name", name)]))
 }
@@ -617,6 +614,11 @@ fn a_preview_says_what_would_happen_and_changes_nothing(cx: &mut TestAppContext)
             .is_some_and(|rate| rate > 0.0)
     );
     assert_eq!(preview["rate_source"], "published");
+    assert_eq!(preview["estimated_rates"][0]["vram_gib"], Value::Null);
+    assert_eq!(
+        preview["estimated_rates"][0]["cu_per_hour"],
+        preview["estimated_rate_cu_per_hour"]
+    );
     assert_eq!(preview["policy"]["max_runtime"], 7200, "{preview}");
     assert_eq!(preview["attempts"], 3);
     assert_eq!(preview["session_limit"]["limit"], 2);
@@ -631,6 +633,18 @@ fn a_preview_says_what_would_happen_and_changes_nothing(cx: &mut TestAppContext)
         data(ask(&mut app, start(Some(Accelerator::None), None, false)))["preview"]["min_vram_mib"],
         Value::Null
     );
+    // Colab picks an A100's card: a figure for each, and the single one is the highest known.
+    let a100 = data(ask(&mut app, start(Some(Accelerator::A100), None, false)));
+    let a100 = &a100["preview"];
+    assert_eq!(
+        a100["estimated_rates"],
+        serde_json::json!([
+            { "vram_gib": 40, "cu_per_hour": 9.59, "source": "published", "measured_at": null },
+            { "vram_gib": 80, "cu_per_hour": null, "source": null, "measured_at": null },
+        ]),
+        "{a100}"
+    );
+    assert_eq!(a100["estimated_rate_cu_per_hour"], 9.59);
     assert!(!app.read(|state, _| state.is_provisioning()));
     assert!(app.read(|state, _| state.new_session().is_none() && state.overlay().is_none()));
     app.settle();
@@ -683,12 +697,16 @@ fn a_start_shows_in_the_window_and_ends_in_a_listed_runtime(cx: &mut TestAppCont
     // The window's own start: its progress, the quit prompt and the status all know of it.
     assert!(app.read(|state, _| state.is_provisioning()));
     assert!(app.read(|state, _| state.billing().provisioning));
-    assert!(matches!(
-        app.read(|state, _| state.new_session().map(|session| session.phase.clone())),
-        Some(ProvisionPhase::Running)
-    ));
+    assert_eq!(
+        app.read(|state, _| state
+            .starts()
+            .iter()
+            .map(|start| (start.session.spec.name.clone(), start.session.phase.clone()))
+            .collect::<Vec<_>>()),
+        [("train-1".to_owned(), ProvisionPhase::Running)]
+    );
     assert!(
-        app.read(|state, _| state.overlay().is_none()),
+        app.read(|state, _| state.overlay().is_none() && state.new_session().is_none()),
         "no dialog pops up"
     );
     let status = data(ask(&mut app, Command::Status));
@@ -821,13 +839,19 @@ fn cancelling_a_start_leaves_no_runtime_behind(cx: &mut TestAppContext) {
     let (_, id) = followed(ask(&mut app, start(Some(Accelerator::A100), None, true)));
     let preview = data(ask(&mut app, cancel(&id, false)));
     assert_eq!(preview["preview"]["operation"]["id"], id.as_str());
-    assert!(
-        !app.read(|state, _| state.is_cancelling_provision()),
-        "a preview cancels nothing"
-    );
+    let winding_down = |app: &mut TestApp<'_>| {
+        app.read(|state, _| {
+            state
+                .starts()
+                .iter()
+                .any(|start| state.is_cancelling_start(start.id))
+        })
+    };
+    assert!(!winding_down(&mut app), "a preview cancels nothing");
     let (cancelling, _) = followed(ask(&mut app, cancel(&id, true)));
     assert_eq!(cancelling["state"], "running");
     assert_eq!(cancelling["cancelling"], true);
+    assert!(winding_down(&mut app));
     app.draw_now();
     assert!(
         app.shown(PROVISIONING_SELECTOR),
@@ -962,24 +986,63 @@ fn stop_reaches_every_runtime_sessions_lists(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_start_is_refused_while_one_runs_or_the_form_is_open(cx: &mut TestAppContext) {
+fn a_start_runs_beside_another_but_not_while_the_form_is_open(cx: &mut TestAppContext) {
     let mut app = TestApp::with(cx, changes_allowed(CHANGES_ALLOWED, MockScenario::single()));
-    let (_, id) = followed(ask(&mut app, start(None, None, true)));
+    on_sessions(&mut app);
+    let (_, first) = followed(ask(&mut app, start(Some(Accelerator::T4), None, true)));
+    let first_name = app.read(|state, _| state.starts()[0].session.spec.name.clone());
     for yes in [false, true] {
         assert_eq!(
-            refusal(ask(&mut app, start(None, None, yes))),
-            Code::AlreadyStarting,
-            "refused, not queued"
+            refusal(ask(
+                &mut app,
+                start(Some(Accelerator::L4), Some(&first_name), yes)
+            )),
+            Code::InvalidRequest,
+            "not under the name of a start under way, also in a preview"
         );
     }
-    app.settle();
+    let preview = data(ask(&mut app, start(Some(Accelerator::L4), None, false)));
+    let limit = &preview["preview"]["session_limit"];
     assert_eq!(
-        followed(ask(&mut app, operation(&id))).0["state"],
-        "succeeded"
+        limit["counted"].as_array().map(Vec::len),
+        Some(1),
+        "the start under way counts: {limit}"
     );
-    assert_eq!(listed(&mut app).len(), 1, "only the first one started");
+    assert_eq!(limit["allows"], true);
+    let name = preview["preview"]["name"]
+        .as_str()
+        .expect("a name")
+        .to_owned();
+    assert_ne!(name, first_name, "not the name of the start under way");
+    let (second_op, second) = followed(ask(&mut app, start(Some(Accelerator::L4), None, true)));
+    assert_eq!(second_op["state"], "running");
+    assert_eq!(second_op["runtime"]["name"], name.as_str());
+    assert_eq!(app.read(|state, _| state.starts().len()), 2);
+    assert_eq!(
+        refusal(ask(&mut app, start(None, None, true))),
+        Code::SessionLimitReached,
+        "both count against the limit of two"
+    );
+    // In a headless test a frame can run the starts to their end, so nothing is asked after it.
+    app.draw_now();
+    for start in [&first_name, &name] {
+        assert!(
+            app.shown(&start_selector(start)),
+            "{start} has its own card"
+        );
+    }
 
-    on_sessions(&mut app);
+    app.settle();
+    for id in [&first, &second] {
+        assert_eq!(
+            followed(ask(&mut app, operation(id))).0["state"],
+            "succeeded"
+        );
+    }
+    assert_eq!(listed(&mut app).len(), 2, "both started");
+    assert!(app.read(|state, _| state.starts().is_empty()));
+
+    app.update(|state, cx| state.update_defaults(|d| d.max_concurrent_sessions = 3, cx));
     app.click(NEW_SESSION_SELECTOR);
     assert!(matches!(
         app.read(|state, _| state.overlay().cloned()),

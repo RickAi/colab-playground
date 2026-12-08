@@ -9,8 +9,11 @@ asks for and what it receives before anything is installed.
 **Being listed is not a guarantee.** When a plugin is added, its author states that it meets the
 rules below, and nobody else runs it. The app installs whatever the repository holds on the day you
 install it, so a plugin can change after it was listed. Its script runs on your paid runtime and
-receives what you type into its form, plus your saved Hugging Face token if it asks for it
-([Security model](PLUGINS.md#security-model)). Install only plugins you trust.
+receives what you type into its form. If it asks for them, it also receives your saved Hugging
+Face token, and your Google Drive once you connect Drive for a run. Drive then stays connected
+until the runtime stops, and anything that runs there, later plugins included, can read, change
+and delete your files in it ([Security model](PLUGINS.md#security-model)). Install only plugins
+you trust.
 
 | Plugin | What it does | Tested on | Receives |
 | --- | --- | --- | --- |
@@ -25,7 +28,10 @@ alphabetical order of the name:
   URL, which is what users paste to install it.
 - **What it does:** one sentence, in the user's words.
 - **Tested on:** the accelerators you ran it on, its default `accelerator` first.
-- **Receives:** `Its form`, or `Its form and your Hugging Face token` for `needs = ["hf_token"]`.
+- **Receives:** what its `needs` asks for: `Its form` for none,
+  `Its form and your Hugging Face token` for `hf_token`,
+  `Its form and your Google Drive if you connect it` for `drive`, and
+  `Its form, your Hugging Face token and your Google Drive if you connect it` for both.
 
 A plugin is listed when:
 

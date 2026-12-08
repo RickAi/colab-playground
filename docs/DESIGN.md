@@ -33,7 +33,8 @@ Concretely:
 - State is honest: stale data is marked stale, estimates are marked `≈`, and mock mode carries a
   visible "Demo data" badge.
 - Switching account switches what the app shows and acts on; before switching it lists what is
-  affected (open tunnels close; sessions on the old account keep running under their watchdog).
+  affected (open tunnels close; sessions on the old account keep running under their watchdog,
+  unless Colab ends one that nothing is connected to).
 
 ## Goals and non-goals (v1)
 
@@ -46,15 +47,14 @@ Goals
 - English, 简体中文, 繁體中文, 日本語, 한국어. Light, dark and follow-system appearance.
 - Colab core: CLI install, accounts (login / switch / remove), sessions (create with hardware
   targeting + retry, list, stop), port forwarding, cost guards.
-- Plugins: everything beyond the Colab core is a plugin. `llama-cpp` is bundled.
+- Plugins: everything beyond the Colab core is a plugin. `llama-cpp` (deploy a model) and
+  `notebook-job` (run a notebook) are bundled.
 - A mock backend drives the whole UI without WSL, the CLI or a Google account.
 - Control from the command line: `colab-playground ctl` lets scripts and AI agents read what the
-  running app shows, and start, stop and extend runtimes, set an auto-stop on one that has none,
-  forward their ports, run code on them, refresh what the app shows and switch accounts through
-  it. It asks the copy of the app that owns the state and never builds a backend of its own, so
-  what it reads and does is what the window shows. It is off until the user turns it on in
-  Settings, and changes need a second permission of their own
-  ([what comes next](ROADMAP.md#headless-control)).
+  running app shows and make changes through it ([COMMAND_LINE.md](COMMAND_LINE.md)). It asks the
+  copy of the app that owns the state and never builds a backend of its own, so what it reads and
+  does is what the window shows. It is off until the user turns it on in Settings, and changes
+  need a second permission of their own ([what comes next](ROADMAP.md#headless-control)).
 
 Non-goals (v1)
 
@@ -75,8 +75,8 @@ They apply to every contributor and agent.
    task only. Afterwards it tells the user what ran and that every runtime it started is gone.
    Prefer a CPU runtime, stop every runtime you start, and confirm with `colab sessions` that it
    is gone. No test runs a real `colab` (rules 3 and 4). The CLI is open source
-   (github.com/googlecolab/google-colab-cli, installed version 0.8.0), and its source answers
-   most questions without a runtime.
+   (github.com/googlecolab/google-colab-cli), and its source answers most questions without a
+   runtime.
    - Pass one throw-away state file (`--config`) to every command: `sessions` prunes from the
      state file it is given every record the signed-in account does not hold, the app keeps one
      such file per account, and `stop` of a name its file does not know prints "not found" and
@@ -133,6 +133,9 @@ Properties the code must keep. A change that breaks one is wrong even if every t
   brings the owner's window forward and exits, and `ctl` only asks the owner. An owner that
   ended, however it ended, does not block the next start. Where the folder cannot be locked at
   all, the app still starts, but without a control endpoint.
+- **The window closes into the tray only while the tray icon shows**, so the app never keeps
+  running out of the user's reach. Without the icon, closing the window quits, asking first while
+  runtimes bill.
 - **The control endpoint is reachable only from this computer and only by this user, and never
   returns a secret.** It listens on loopback only. A request without the owner's token, which is
   kept in a file only the user can read, gets nothing. The token is never on a command line or in

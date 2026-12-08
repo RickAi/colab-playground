@@ -1,5 +1,5 @@
 //! What `colab-playground ctl` is told: what the app shows now, as JSON with stable names, and
-//! the two permissions in front of everything it asks (what it may change is in `operations`).
+//! the two permissions in front of everything it asks (what it may change is in [`changes`]).
 //!
 //! Unknown is never reported as empty or zero (`docs/DESIGN.md`, "Invariants"). A list the
 //! app has not loaded is left out and its `state` says why; a total over accounts whose usage
@@ -20,11 +20,17 @@ use colab_playground_core::{
 use gpui::{App, Context};
 use serde::Serialize;
 
-use super::{AppState, EndReason, Load, Op, operations::Refusal, runtime_label, usage::is_stale};
 use crate::{
     control::{Code, Command, Response},
     i18n::{keys, tr, tr_args},
+    state::{AppState, EndReason, Load, Op, runtime_label, usage::is_stale},
 };
+
+mod changes;
+
+pub(super) use changes::Operations;
+use changes::Refusal;
+pub use changes::{CODE_POLL, ENDED_OPERATIONS_KEPT, OUTPUT_KEPT, RUNNING_CODE_LIMIT};
 
 /// A value the app loads, as `{"state": ...}` with the value's fields beside it when ready.
 #[derive(Serialize)]

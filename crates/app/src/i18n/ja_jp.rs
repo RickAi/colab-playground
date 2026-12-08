@@ -28,12 +28,12 @@ pub(super) const MESSAGES: Messages = &[
     ),
     (
         SESSIONS_SUBTITLE,
-        "Colab の GPU・TPU ランタイム（コストガード付き）。",
+        "Colab の CPU・GPU・TPU ランタイム（コストガード付き）。",
     ),
     (SESSIONS_EMPTY_TITLE, "実行中のランタイムはありません"),
     (
         SESSIONS_EMPTY_BODY,
-        "セッションを開始すると、GPU または TPU ランタイムを利用できます。保存済みのすべてのアカウントのランタイムが、ブラウザーで開いたものも含めてここに表示されます。",
+        "セッションを開始すると、CPU・GPU・TPU ランタイムを利用できます。保存済みのすべてのアカウントのランタイムが、ブラウザーで開いたものも含めてここに表示されます。",
     ),
     (
         PLUGINS_SUBTITLE,
@@ -55,7 +55,7 @@ pub(super) const MESSAGES: Messages = &[
     (SETTINGS_GENERAL_TITLE, "全般"),
     (
         SETTINGS_GENERAL_DESCRIPTION,
-        "Colab Playground の表示言語と外観。",
+        "Colab Playground の表示言語と外観、およびウィンドウを閉じたときの動作。",
     ),
     (SETTINGS_LANGUAGE_TITLE, "言語"),
     (
@@ -73,6 +73,29 @@ pub(super) const MESSAGES: Messages = &[
         SETTINGS_APPEARANCE_DESCRIPTION,
         "「システム」はオペレーティング システムのライト／ダーク設定に従い、変更されたときも追従します。",
     ),
+    (SETTINGS_TRAY_TITLE, "トレイで実行を続ける"),
+    (
+        SETTINGS_TRAY_DESCRIPTION,
+        "ウィンドウを閉じても Colab Playground は実行を続け、アイコンがシステムトレイに残ります。ポート転送は開いたままで、ランタイムの課金も続きます。終了はアイコンのメニューから行います。",
+    ),
+    (
+        SETTINGS_TRAY_UNAVAILABLE,
+        "このデスクトップにはトレイアイコンが表示されないため、ウィンドウを閉じると終了します。トレイを使えるようにしたら（GNOME では AppIndicator 拡張機能が必要です）、この設定をいったんオフにしてからオンに戻してください。",
+    ),
+    (
+        SETTINGS_TRAY_FAILED,
+        "システムトレイにアイコンを追加できなかったため、ウィンドウを閉じると終了します。この設定をいったんオフにしてからオンに戻すと、もう一度試します。",
+    ),
+    (SETTINGS_MENU_BAR_TITLE, "メニューバーで実行を続ける"),
+    (
+        SETTINGS_MENU_BAR_DESCRIPTION,
+        "ウィンドウを閉じても Colab Playground は実行を続け、アイコンがメニューバーに残ります。ポート転送は開いたままで、ランタイムの課金も続きます。終了はアイコンのメニューから行います。",
+    ),
+    (
+        SETTINGS_MENU_BAR_FAILED,
+        "メニューバーにアイコンを追加できなかったため、ウィンドウを閉じると終了します。この設定をいったんオフにしてからオンに戻すと、もう一度試します。",
+    ),
+    (TRAY_OPEN, "Colab Playground を開く"),
     (SETTINGS_ABOUT_TITLE, "このアプリについて"),
     (
         SETTINGS_ABOUT_DESCRIPTION,
@@ -657,7 +680,6 @@ pub(super) const MESSAGES: Messages = &[
         ERR_CODE_FAILED,
         "コードが失敗しました。終了コードが 0 以外だったか、ランタイム上の何かによって終了されました。",
     ),
-    (ERR_HEALTH_CHECK_FAILED, "サービスが応答しませんでした。"),
     (
         ERR_GIT_FAILED,
         "Git リポジトリをダウンロードできませんでした。",
@@ -750,6 +772,7 @@ pub(super) const MESSAGES: Messages = &[
     (SESSIONS_COUNT_ONE, "ランタイム 1 件"),
     (SESSIONS_COUNT_MANY, "ランタイム {count} 件"),
     (SESSIONS_STARTING, "{name} を開始しています"),
+    (SESSIONS_START_FAILED, "{name} を開始できませんでした"),
     (RUNTIME_HARDWARE, "ハードウェア"),
     (RUNTIME_UPTIME, "実行時間"),
     (RUNTIME_RATE, "消費ペース"),
@@ -874,7 +897,6 @@ pub(super) const MESSAGES: Messages = &[
         "キャンセルすると、ここで作成したランタイムはすべて停止されるため、課金が残ることはありません。",
     ),
     (NEW_READY, "{name} の準備ができました。"),
-    (NEW_FAILED, "ランタイムを開始できませんでした"),
     (
         NEW_CANCELLED,
         "キャンセルしました。実行中のものは残っていません。",
@@ -991,7 +1013,7 @@ pub(super) const MESSAGES: Messages = &[
     ),
     (
         QUIT_LEAVE_EXPLAINED,
-        "実行したままにすると、アプリを閉じた後もコンピューティング ユニットを消費し続けます。自動停止が設定されたランタイムは、アプリではなく、ランタイム自体のウォッチドッグによって停止されます。",
+        "実行したままにすると、アプリを閉じた後もコンピューティング ユニットを消費し続けます。自動停止が設定されたランタイムは、アプリではなく、ランタイム自体のウォッチドッグによって停止されます。何も接続されていないランタイムは Colab によって終了されることもあり、その上で実行中の処理も一緒に終了します。",
     ),
     (QUIT_STOPPING, "すべてのランタイムを停止しています…"),
     (QUIT_STOP_FAILED, "{name} を停止できませんでした：{why}"),
@@ -1565,5 +1587,44 @@ pub(super) const MESSAGES: Messages = &[
     (
         ERR_DRIVE_NOT_CONNECTED,
         "Google ドライブを接続できませんでした。",
+    ),
+    (
+        ERR_ACCELERATOR_UNAVAILABLE,
+        "Colab には今、このハードウェアの空きがありません。",
+    ),
+    (
+        PROV_WAITING,
+        "Colab に {accelerator} の空きがありません。空くのを待っています（{waited} 経過・最長 {max}、申請 {count} 回）…",
+    ),
+    (
+        PROV_WAITED,
+        "Colab に {accelerator} の空きがなく、{waited} 待ちました（申請 {count} 回）",
+    ),
+    (PROV_WAITING_HEADLINE, "{accelerator} の空きを待っています"),
+    (DEF_MAX_WAIT, "ハードウェアの空きを待つ最長時間"),
+    (
+        DEF_MAX_WAIT_HINT,
+        "選んだハードウェアに Colab の空きがないとき、「試行の間隔」ごとに申請し直し、最長でこの時間だけ待ちます。待っている間は課金されません。0 にすると待ちません。",
+    ),
+    (
+        PROV_MAX_WAIT_HINT,
+        "待っている間は課金されません。0 にすると待ちません。",
+    ),
+    (PROV_RATE_CARD, "{card}：{rate}"),
+    (PROV_RATE_UNKNOWN, "まだ不明"),
+    (PROV_RATE_CARD_MEASURED, "{card}：{age}に測定。"),
+    (
+        PROV_RATE_CARD_PUBLISHED,
+        "{card}：ほかのユーザーが公開した値。",
+    ),
+    (PROV_RATE_CARD_UNKNOWN, "{card}：公開された値はありません。"),
+    (
+        PROV_RATE_UNTIL_MEASURED,
+        "アプリが測定すると、その値に切り替わります。",
+    ),
+    (FMT_SENTENCES, "{first}{second}"),
+    (
+        SWITCH_COLAB_MAY_END,
+        "これらのうち何も接続されていないランタイムは Colab によって終了されることがあり、その上で実行中の処理も一緒に終了します。",
     ),
 ];

@@ -350,7 +350,10 @@ fn quant_preview(
     let theme = cx.theme();
     let sizes: Vec<u32> = match form.provision.min_vram_mib {
         Some(mib) => vec![mib],
-        None => quant::vram_choices_gib(form.provision.accelerator)
+        None => form
+            .provision
+            .accelerator
+            .vram_choices_gib()
             .iter()
             .map(|gib| gib * MIB_PER_GIB)
             .collect(),
@@ -582,7 +585,7 @@ fn target_card(
             .child(provision_form::render(
                 "run",
                 &form.provision,
-                state.measured_rate(&form.provision),
+                state.expected_rates(&form.provision),
                 edit,
                 None,
                 cx,

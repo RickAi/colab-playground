@@ -15,16 +15,19 @@
 //! interrupted add can be rolled back on the next start.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::cli::find_result;
 use crate::clock::{CancelToken, serde_secs};
 use crate::error::{Error, ErrorKind, Result};
-use crate::host::{Host, ScriptRequest, tail};
+use crate::host::{Host, HostChild, ScriptRequest, Stream, tail};
 use crate::outside::CliSession;
 use crate::usage::{Usage, UsageSnapshot};
 
@@ -255,12 +258,158 @@ pub struct HelperStatus {
     pub legacy_token: bool,
 }
 
+const HELPER_TIMEOUT: Duration = Duration::from_secs(120);
+const HELPER_POLL: Duration = Duration::from_millis(50);
+const MAX_STDERR_BYTES: usize = 4096;
+
+#[derive(Debug)]
+struct HelperWorker {
+    child: HostChild,
+    /// Writes to the worker's stdin on a background thread so a full pipe during startup or
+    /// request writes never blocks `call_with_input` past its deadline or cancellation token.
+    stdin_tx: mpsc::Sender<Vec<u8>>,
+    stderr: String,
+}
+
+impl HelperWorker {
+    fn spawn(
+        host: &Host,
+        python: &str,
+        base_env: &[(String, String)],
+        source: &str,
+    ) -> Result<Self> {
+        let mut req = ScriptRequest::new(RUN_HELPER)
+            .arg("serve")
+            .stdin_pipe()
+            .timeout(HELPER_TIMEOUT);
+        req.env = base_env.to_vec();
+        req.env.push(("CPG_PY".into(), python.to_owned()));
+        let mut child = host.spawn(req)?;
+        let mut pipe = child
+            .take_stdin()
+            .ok_or_else(|| Error::new(ErrorKind::Io).detail("helper stdin is not a pipe"))?;
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            for chunk in stdin_rx {
+                if pipe.write_all(&chunk).is_err() || pipe.flush().is_err() {
+                    break;
+                }
+            }
+        });
+        let mut init = format!("{}\n", source.len()).into_bytes();
+        init.extend_from_slice(source.as_bytes());
+        stdin_tx
+            .send(init)
+            .map_err(|_| Error::new(ErrorKind::Io).detail("helper stdin writer stopped"))?;
+        Ok(HelperWorker {
+            child,
+            stdin_tx,
+            stderr: String::new(),
+        })
+    }
+
+    fn send_request(&mut self, op: &str, args: &[String], input: &[u8]) -> Result<()> {
+        let mut obj = serde_json::Map::with_capacity(3);
+        obj.insert("op".into(), serde_json::Value::String(op.to_owned()));
+        obj.insert(
+            "args".into(),
+            serde_json::Value::Array(
+                args.iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        if !input.is_empty() {
+            use base64::Engine as _;
+            obj.insert(
+                "input_b64".into(),
+                serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(input)),
+            );
+        }
+        let mut line = serde_json::to_vec(&serde_json::Value::Object(obj))?;
+        line.push(b'\n');
+        self.stdin_tx
+            .send(line)
+            .map_err(|_| Error::new(ErrorKind::Io).detail("helper stdin closed"))
+    }
+
+    fn append_stderr(&mut self, text: &str) {
+        if !self.stderr.is_empty() {
+            self.stderr.push('\n');
+        }
+        self.stderr.push_str(text);
+        if self.stderr.len() > MAX_STDERR_BYTES {
+            let cut = self.stderr.len() - MAX_STDERR_BYTES;
+            let start = self
+                .stderr
+                .char_indices()
+                .find(|(i, _)| *i >= cut)
+                .map_or(self.stderr.len(), |(i, _)| i);
+            self.stderr.drain(..start);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct WorkerSlot {
+    state: Mutex<WorkerState>,
+    available: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct WorkerState {
+    busy: bool,
+    worker: Option<HelperWorker>,
+}
+
+struct WorkerLease<'a> {
+    slot: &'a WorkerSlot,
+    worker: Option<HelperWorker>,
+}
+
+impl Drop for WorkerLease<'_> {
+    fn drop(&mut self) {
+        let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.worker = self.worker.take();
+        st.busy = false;
+        self.slot.available.notify_one();
+    }
+}
+
+impl WorkerSlot {
+    fn acquire(&self, deadline: Instant, cancel: &CancelToken) -> Result<WorkerLease<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::new(ErrorKind::Cancelled));
+            }
+            if !st.busy {
+                st.busy = true;
+                let worker = st.worker.take();
+                return Ok(WorkerLease { slot: self, worker });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::new(ErrorKind::Timeout));
+            }
+            let wait = HELPER_POLL.min(deadline - now);
+            let (next, _) = self
+                .available
+                .wait_timeout(st, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Helper {
     host: Host,
     python: String,
     base_env: Vec<(String, String)>,
     source: String,
+    worker: Arc<WorkerSlot>,
 }
 
 /// Starts the helper: a fixed loader reads `<len>\n<source>` from stdin and
@@ -281,6 +430,7 @@ impl Helper {
             python: python.into(),
             base_env,
             source: ACCOUNT_HELPER_PY.to_owned(),
+            worker: Arc::new(WorkerSlot::default()),
         }
     }
 
@@ -298,7 +448,7 @@ impl Helper {
             .arg(op)
             .args(args.iter().cloned())
             .stdin_bytes(stdin)
-            .timeout(Duration::from_secs(120));
+            .timeout(HELPER_TIMEOUT);
         req.env = self.base_env.clone();
         req.env.push(("CPG_PY".into(), self.python.clone()));
         req
@@ -323,22 +473,83 @@ impl Helper {
         input: &[u8],
         cancel: &CancelToken,
     ) -> Result<serde_json::Value> {
-        let out = self
-            .host
-            .run_quiet(self.request_with_input(op, args, input), cancel)?;
-        let Some(v) = find_result(&out.stdout) else {
-            let kind = if matches!(out.code, Some(126) | Some(127)) {
-                ErrorKind::NotInstalled
-            } else {
-                ErrorKind::Other
-            };
-            return Err(Error::new(kind)
-                .detail(format!("account helper failed: {}", tail(&out.stderr, 600))));
-        };
-        if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
-            return Ok(v);
+        let acquire_deadline = Instant::now() + HELPER_TIMEOUT;
+        let mut lease = self.worker.acquire(acquire_deadline, cancel)?;
+        let reused = lease.worker.is_some();
+        if lease.worker.is_none() {
+            lease.worker = Some(HelperWorker::spawn(
+                &self.host,
+                &self.python,
+                &self.base_env,
+                &self.source,
+            )?);
         }
-        Err(helper_error(&v))
+        if let Some(worker) = lease.worker.as_mut() {
+            worker.stderr.clear();
+            if worker.send_request(op, args, input).is_err() {
+                let dead = lease.worker.take().expect("helper worker present");
+                if !reused {
+                    return Err(worker_exit_error(dead));
+                }
+                // Reused worker's pipe closed before this request; respawn once.
+                drop(dead);
+                let mut fresh =
+                    HelperWorker::spawn(&self.host, &self.python, &self.base_env, &self.source)?;
+                if fresh.send_request(op, args, input).is_err() {
+                    return Err(worker_exit_error(fresh));
+                }
+                lease.worker = Some(fresh);
+            }
+        }
+        // Once the request is sent, give the operation a full timeout so a call that queued
+        // behind a slow refresh is never killed mid-mutation with milliseconds left.
+        let op_deadline = Instant::now() + HELPER_TIMEOUT;
+        loop {
+            if cancel.is_cancelled() {
+                lease.worker = None;
+                return Err(Error::new(ErrorKind::Cancelled));
+            }
+            let now = Instant::now();
+            if now >= op_deadline {
+                lease.worker = None;
+                return Err(Error::new(ErrorKind::Timeout));
+            }
+            let wait = HELPER_POLL.min(op_deadline - now);
+            let recv = lease
+                .worker
+                .as_ref()
+                .expect("helper worker present")
+                .child
+                .recv_line(wait);
+            match recv {
+                Ok(line) => match line.stream {
+                    Stream::Stderr => {
+                        if let Some(worker) = lease.worker.as_mut() {
+                            worker.append_stderr(&line.text);
+                        }
+                    }
+                    Stream::Stdout => {
+                        if let Some(v) = find_result(&line.text) {
+                            // Drop the worker on keyring failures so a hung `kr_get` reader
+                            // thread is terminated and Python's keyring re-discovers backends
+                            // on the next attempt (e.g. after unlocking or "Check again").
+                            if has_keyring_unavailable(&v) {
+                                lease.worker = None;
+                            }
+                            if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
+                                return Ok(v);
+                            }
+                            return Err(helper_error(&v));
+                        }
+                    }
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    let dead = lease.worker.take().expect("helper worker present");
+                    return Err(worker_exit_error(dead));
+                }
+            }
+        }
     }
 
     fn ids(ids: &[AccountId]) -> Vec<String> {
@@ -610,6 +821,39 @@ impl RemoteAssignment {
     }
 }
 
+fn worker_exit_error(mut dead: HelperWorker) -> Error {
+    while let Ok(line) = dead.child.recv_line(Duration::from_millis(20)) {
+        if matches!(line.stream, Stream::Stderr) {
+            dead.append_stderr(&line.text);
+        }
+    }
+    let code = dead.child.wait();
+    let kind = if matches!(code, Some(126) | Some(127)) {
+        ErrorKind::NotInstalled
+    } else {
+        ErrorKind::Other
+    };
+    Error::new(kind).detail(format!(
+        "account helper failed: {}",
+        tail(&dead.stderr, 600)
+    ))
+}
+
+fn has_keyring_unavailable(v: &serde_json::Value) -> bool {
+    let is_kr = |obj: &serde_json::Value| {
+        obj.get("error")
+            .and_then(|e| e.get("kind"))
+            .and_then(|k| k.as_str())
+            == Some("keyring_unavailable")
+    };
+    if is_kr(v) {
+        return true;
+    }
+    v.get("accounts")
+        .and_then(|a| a.as_array())
+        .is_some_and(|items| items.iter().any(is_kr))
+}
+
 fn helper_error(reply: &serde_json::Value) -> Error {
     let text = |key: &str| reply.get("error")?.get(key)?.as_str();
     let error = Error::new(ErrorKind::from_str_lossy(text("kind").unwrap_or("other")))
@@ -775,6 +1019,64 @@ mod tests {
         assert_eq!(
             auth_url_from_line("To authorize colab-cli, visit this URL"),
             None
+        );
+    }
+
+    #[test]
+    fn worker_slot_acquire_respects_cancel_and_deadline() {
+        let slot = Arc::new(WorkerSlot::default());
+        let active_cancel = CancelToken::new();
+        let lease = slot
+            .acquire(Instant::now() + Duration::from_secs(5), &active_cancel)
+            .unwrap();
+
+        // Queued caller observes cancellation while another call holds the worker.
+        let waiter_cancel = CancelToken::new();
+        let cancel_trigger = waiter_cancel.clone();
+        let waiter_slot = Arc::clone(&slot);
+        let t0 = Instant::now();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_trigger.cancel();
+        });
+        let err = waiter_slot
+            .acquire(Instant::now() + Duration::from_secs(5), &waiter_cancel)
+            .err()
+            .expect("cancelled waiter must fail");
+        trigger.join().unwrap();
+        assert!(err.is(ErrorKind::Cancelled));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "cancellation waited too long: {:?}",
+            t0.elapsed()
+        );
+
+        // Queued caller observes deadline expiry without discarding the active lease.
+        let timeout_err = slot
+            .acquire(
+                Instant::now() + Duration::from_millis(80),
+                &CancelToken::new(),
+            )
+            .err()
+            .expect("timed-out waiter must fail");
+        assert!(timeout_err.is(ErrorKind::Timeout));
+
+        // Dropping the active lease allows the next caller to acquire immediately.
+        drop(lease);
+        assert!(
+            slot.acquire(Instant::now() + Duration::from_secs(1), &CancelToken::new())
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_interpreter_reports_not_installed() {
+        let h = Helper::new(Host::Local, "/nonexistent-cpg-python-binary", vec![]);
+        let err = h.status(&[], &CancelToken::new()).unwrap_err();
+        assert!(
+            err.is(ErrorKind::NotInstalled),
+            "expected NotInstalled, got {err:?}"
         );
     }
 }

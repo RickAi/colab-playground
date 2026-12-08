@@ -7,13 +7,16 @@ use std::time::{Duration, SystemTime};
 use colab_playground::{
     i18n::{self, Language},
     route::Route,
-    state::{EndReason, Overlay, ProvisionPhase, ProvisionProgress},
+    state::{AppState, EndReason, Overlay, ProvisionPhase, ProvisionProgress},
     ui::{
         overlays::{
             FORWARD_BODY, FORWARD_SUBMIT, NEW_SESSION_FORM, NEW_SESSION_LIMIT, NEW_SESSION_START,
-            RESERVED_NOTE,
+            RESERVED_NOTE, STOP_CONFIRM,
         },
-        pages::sessions::{NEW_SESSION_SELECTOR, forward_selector, stop_selector},
+        pages::sessions::{
+            NEW_SESSION_SELECTOR, PROVISIONING_SELECTOR, forward_selector, start_cancel_selector,
+            start_dismiss_selector, start_selector, start_show_selector, stop_selector,
+        },
         progress, provision_form,
     },
 };
@@ -29,14 +32,7 @@ use gpui::{
     Context, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, px, size,
 };
 
-use crate::support::{Options, TestApp, click_at, mount};
-
-const STOP_CONFIRM: &str = "stop-confirm";
-
-fn on_sessions(app: &mut TestApp<'_>) {
-    app.click(Route::Sessions.nav_selector());
-    assert_eq!(app.route(), Route::Sessions);
-}
+use crate::support::{Options, TestApp, click_at, mount, on_sessions};
 
 fn runtime_names(app: &mut TestApp<'_>) -> Vec<String> {
     app.read(|state, _| {
@@ -297,6 +293,133 @@ fn cancelling_while_a_runtime_exists_leaves_nothing_billing(cx: &mut TestAppCont
     assert!(runtime_names(&mut app).is_empty());
 }
 
+/// Changes the state without drawing: in a headless test a frame can run the backend calls in
+/// flight to their end.
+fn without_drawing<R>(
+    app: &mut TestApp<'_>,
+    update: impl FnOnce(&mut AppState, &mut Context<AppState>) -> R,
+) -> R {
+    let state = app.state.clone();
+    app.cx.update(|_, cx| state.update(cx, update))
+}
+
+fn starting(state: &AppState) -> Vec<(String, ProvisionPhase)> {
+    state
+        .starts()
+        .iter()
+        .map(|start| (start.session.spec.name.clone(), start.session.phase.clone()))
+        .collect()
+}
+
+#[gpui::test]
+fn a_second_runtime_starts_while_the_first_is_still_starting(cx: &mut TestAppContext) {
+    let mut app = TestApp::with(cx, Options::scenario(MockScenario::single()));
+    on_sessions(&mut app);
+    without_drawing(&mut app, |state, cx| {
+        state.open_new_session(cx);
+        state.edit_new_session(|spec| spec.accelerator = Accelerator::A100, cx);
+        state.start_provision("first".into(), cx);
+        state.close_overlay(cx);
+        state.open_new_session(cx);
+        assert_eq!(
+            state.new_session().map(|session| session.phase.clone()),
+            Some(ProvisionPhase::Editing),
+            "New session opens a fresh form, not the progress of the start under way"
+        );
+        assert!(state.session_limit_reached().is_none(), "Start is offered");
+        state.edit_new_session(|spec| spec.accelerator = Accelerator::T4, cx);
+        // Not under the name of the start under way: the CLI would keep one record of the two.
+        state.start_provision("first".into(), cx);
+        let refused = state.new_session().map(|session| session.phase.clone());
+        assert!(
+            matches!(&refused, Some(ProvisionPhase::Failed(error)) if error.kind == ErrorKind::InvalidInput),
+            "{refused:?}"
+        );
+        assert_eq!(state.starts().len(), 1, "no second start under that name");
+        state.edit_again(cx);
+        state.start_provision("second".into(), cx);
+        state.close_overlay(cx);
+        assert_eq!(
+            starting(state),
+            [
+                ("first".to_owned(), ProvisionPhase::Running),
+                ("second".to_owned(), ProvisionPhase::Running)
+            ]
+        );
+        // Each has its own Cancel: cancelling one leaves the other going.
+        let first = state.starts()[0].id;
+        state.cancel_start(first, cx);
+        assert!(state.is_cancelling_start(first));
+        assert!(!state.is_cancelling_start(state.starts()[1].id));
+    });
+    app.draw_now();
+    for name in ["first", "second"] {
+        assert!(app.shown(&start_selector(name)), "{name} has its own card");
+        assert!(app.shown(&start_cancel_selector(name)));
+    }
+
+    app.settle();
+    assert_eq!(runtime_names(&mut app), ["second"]);
+    let left = app.mock.runtimes(&CancelToken::new()).expect("listing");
+    assert_eq!(
+        left.runtimes.len(),
+        1,
+        "nothing billed is left of the first: {left:?}"
+    );
+    assert!(
+        app.read(|state, _| state.starts().is_empty()),
+        "a cancelled start and one that got its runtime leave no card"
+    );
+    assert!(!app.shown(PROVISIONING_SELECTOR));
+}
+
+#[gpui::test]
+fn a_start_that_fails_while_hidden_says_why_until_it_is_seen(cx: &mut TestAppContext) {
+    let options = Options {
+        failures: MockFailures {
+            not_entitled: vec![Accelerator::H100],
+            ..MockFailures::default()
+        },
+        ..Options::scenario(MockScenario::single())
+    };
+    let mut app = TestApp::with(cx, options);
+    on_sessions(&mut app);
+    let start_hidden = |app: &mut TestApp<'_>, name: &str| {
+        let name = name.to_owned();
+        app.update(|state, cx| {
+            state.open_new_session(cx);
+            state.edit_new_session(
+                |spec| {
+                    spec.accelerator = Accelerator::H100;
+                    spec.min_vram_mib = None;
+                },
+                cx,
+            );
+            state.start_provision(name, cx);
+            state.close_overlay(cx);
+        });
+        app.settle();
+    };
+    start_hidden(&mut app, "big");
+    assert!(app.shown(&start_selector("big")), "the card stays");
+    app.click(&start_show_selector("big"));
+    let Some(ProvisionPhase::Failed(error)) = phase(&mut app) else {
+        panic!("expected the failure, got {:?}", phase(&mut app));
+    };
+    assert_eq!(error.kind, ErrorKind::NotEntitled);
+    assert!(app.shown("error-provision"), "the dialog explains it");
+    app.click("overlay-cancel");
+    assert!(
+        app.read(|state, _| state.starts().is_empty()),
+        "seen, so gone"
+    );
+
+    start_hidden(&mut app, "bigger");
+    app.click(&start_dismiss_selector("bigger"));
+    assert!(app.read(|state, _| state.starts().is_empty()));
+    assert!(!app.shown(PROVISIONING_SELECTOR));
+}
+
 fn no_answer_for_a100() -> Options {
     Options {
         failures: MockFailures {
@@ -345,7 +468,7 @@ fn cancelling_a_request_colab_never_answers_ends_it_and_leaves_nothing(cx: &mut 
 }
 
 #[gpui::test]
-fn a_request_colab_never_answers_fails_once_without_retrying(cx: &mut TestAppContext) {
+fn a_request_colab_never_answers_is_one_of_the_attempts(cx: &mut TestAppContext) {
     let mut app = TestApp::with(cx, no_answer_for_a100());
     provision(&mut app, |spec| {
         spec.accelerator = Accelerator::A100;
@@ -362,9 +485,69 @@ fn a_request_colab_never_answers_fails_once_without_retrying(cx: &mut TestAppCon
             .iter()
             .filter(|e| matches!(e, ProvisionEvent::Allocating { .. }))
             .count(),
-        1,
-        "the CLI already retried for about ten minutes: {events:?}"
+        3,
+        "`colab new` sends its request once: {events:?}"
     );
+    let left = app.mock.runtimes(&CancelToken::new()).expect("listing");
+    assert!(left.runtimes.is_empty(), "{left:?}");
+}
+
+fn no_free_g4(requests: u32) -> Options {
+    Options {
+        failures: MockFailures {
+            unavailable: vec![Accelerator::G4],
+            unavailable_requests: requests,
+            ..MockFailures::default()
+        },
+        ..Options::scenario(MockScenario::single())
+    }
+}
+
+#[gpui::test]
+fn a_start_waits_while_colab_has_no_free_machine(cx: &mut TestAppContext) {
+    let mut app = TestApp::with(cx, no_free_g4(2));
+    provision(&mut app, |spec| {
+        spec.accelerator = Accelerator::G4;
+        spec.max_attempts = 1;
+    });
+    assert!(
+        matches!(phase(&mut app), Some(ProvisionPhase::Ready(_))),
+        "{:?}",
+        phase(&mut app)
+    );
+    let events = events(&mut app);
+    let refused: Vec<u32> = events
+        .iter()
+        .filter_map(|e| match e {
+            ProvisionEvent::WaitingForCapacity { refused, .. } => Some(*refused),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [2],
+        "the wait is kept as its latest answer: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ProvisionEvent::AllocationFailed { .. })),
+        "waiting is not a failed attempt: {events:?}"
+    );
+}
+
+#[gpui::test]
+fn a_start_without_a_wait_says_colab_has_no_free_machine(cx: &mut TestAppContext) {
+    let mut app = TestApp::with(cx, no_free_g4(u32::MAX));
+    provision(&mut app, |spec| {
+        spec.accelerator = Accelerator::G4;
+        spec.max_wait = Duration::ZERO;
+    });
+    let Some(ProvisionPhase::Failed(error)) = phase(&mut app) else {
+        panic!("expected a failure, got {:?}", phase(&mut app));
+    };
+    assert_eq!(error.kind, ErrorKind::AcceleratorUnavailable);
+    assert!(app.shown("error-provision"), "the failure is explained");
     let left = app.mock.runtimes(&CancelToken::new()).expect("listing");
     assert!(left.runtimes.is_empty(), "{left:?}");
 }
@@ -1325,7 +1508,7 @@ fn the_form_shows_what_the_chosen_hardware_burns(cx: &mut TestAppContext) {
             .update(|_, cx| format::approx(cx, &format::cu_rate(cx, rate)));
         assert!(app.shown(&rate_selector(&text)), "{text}");
     };
-    let published = published_rate(Accelerator::T4, false);
+    let published = published_rate(Accelerator::T4, false, None).unwrap();
     assert_ne!(published, mock_rate(Accelerator::T4));
 
     // Nothing ran yet: the figure is the one other users published.
@@ -1341,8 +1524,74 @@ fn the_form_shows_what_the_chosen_hardware_burns(cx: &mut TestAppContext) {
     open_new_session(&mut app);
     pick(&mut app, Accelerator::T4, false);
     shows(&mut app, mock_rate(Accelerator::T4));
-    pick(&mut app, Accelerator::A100, true);
-    shows(&mut app, published_rate(Accelerator::A100, true));
+    pick(&mut app, Accelerator::L4, false);
+    shows(
+        &mut app,
+        published_rate(Accelerator::L4, false, None).unwrap(),
+    );
+}
+
+#[gpui::test]
+fn the_form_shows_an_a100s_burn_rate_for_each_card(cx: &mut TestAppContext) {
+    use colab_playground::{
+        format,
+        i18n::{keys, tr, tr_args},
+        ui::provision_form::rate_selector,
+    };
+    use colab_playground_core::{mock::mock_rate, usage::published_rate};
+    let mut app = TestApp::with(cx, Options::scenario(MockScenario::single()));
+    let pick = |app: &mut TestApp<'_>, high_mem, min_vram_mib| {
+        app.update(|state, cx| {
+            state.edit_new_session(
+                |spec| {
+                    spec.accelerator = Accelerator::A100;
+                    spec.high_mem = high_mem;
+                    spec.min_vram_mib = min_vram_mib;
+                },
+                cx,
+            )
+        });
+    };
+    // Whether the row has the line of the card of `gib` GB at `rate` (`None`: not known).
+    let card = |app: &mut TestApp<'_>, gib: u32, rate: Option<f64>| {
+        let line = app.cx.update(|_, cx| {
+            let rate = match rate {
+                Some(rate) => format::approx(cx, &format::cu_rate(cx, rate)),
+                None => tr(cx, keys::PROV_RATE_UNKNOWN),
+            };
+            let size = format::vram(cx, gib * 1024);
+            tr_args(
+                cx,
+                keys::PROV_RATE_CARD,
+                &[("card", &size), ("rate", &rate)],
+            )
+        });
+        app.shown(&rate_selector(&line))
+    };
+    let published = |high_mem, gib| published_rate(Accelerator::A100, high_mem, Some(gib));
+
+    // Colab picks the card, and other users published one card for each machine shape.
+    open_new_session(&mut app);
+    pick(&mut app, false, None);
+    assert!(card(&mut app, 40, published(false, 40)));
+    assert!(card(&mut app, 80, None));
+    pick(&mut app, true, None);
+    assert!(card(&mut app, 40, None));
+    assert!(card(&mut app, 80, published(true, 80)));
+    // A minimum that only the 80 GB card meets leaves that card.
+    pick(&mut app, false, Some(70_000));
+    assert!(card(&mut app, 80, None));
+    assert!(!card(&mut app, 40, published(false, 40)));
+
+    // The mock's first A100 has 40 GB: what it burns alone stands for that card only.
+    pick(&mut app, false, None);
+    app.click(NEW_SESSION_START);
+    assert!(matches!(phase(&mut app), Some(ProvisionPhase::Ready(_))));
+    app.update(|state, cx| state.close_overlay(cx));
+    open_new_session(&mut app);
+    pick(&mut app, false, None);
+    assert!(card(&mut app, 40, Some(mock_rate(Accelerator::A100))));
+    assert!(card(&mut app, 80, None));
 }
 
 #[gpui::test]

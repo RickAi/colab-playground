@@ -28,8 +28,10 @@ several Google accounts, starts and stops Colab runtimes under cost limits, forw
 runtime to your computer and runs plugins on the runtime. Written in Rust with GPUI and
 [Ely GPUI Components](https://github.com/ELY-Open-Source/Ely-GPUI-Components).
 
-**What it is not:** a notebook editor or a replacement for the CLI; everything goes through
-`colab`. Model deployment is not part of the core: it is a plugin (the bundled llama.cpp one).
+**What it is not:** a Google product (it is an independent project, not affiliated with or
+endorsed by Google), a notebook editor or a replacement for the CLI; everything goes through
+`colab`. Model deployment is not part of the core: it is a plugin (the bundled llama.cpp one), and
+so is running a notebook as a job.
 
 ## Features
 
@@ -44,19 +46,26 @@ runtime to your computer and runs plugins on the runtime. Written in Rust with G
   app is closed. A spending cap and a balance floor are checked while the app runs. Balance, burn
   rate and time left are shown live.
 - **Port forwarding.** Connect a runtime port to `127.0.0.1` on your computer.
+- **Keeps running in the tray.** Closing the window leaves the app behind its tray icon (in the
+  menu bar on macOS), so forwards stay open and the guards keep checking
+  ([how](docs/USAGE.md#closing-the-window)).
 - **Plugins.** A manifest plus one script that runs only on the Colab runtime, never on your
   computer. Bundled: "Deploy a GGUF model" serves a Hugging Face GGUF model with llama.cpp
   (OpenAI-compatible API plus web chat) and picks the best quantisation that fits the GPU it gets.
-  A deployment left running when the app closes is picked up again when it starts. A plugin can
-  ask for your Google Drive, which you connect for a run if you choose to. Write your own with
+  A deployment left running when the app closes is picked up again when it starts, unless Colab
+  ended its runtime meanwhile (it may end one that nothing is connected to). A plugin can ask for
+  your Google Drive, which you connect for a run if you choose to. Write your own with
   [docs/PLUGINS.md](docs/PLUGINS.md) and get it listed for others in
   [docs/COMMUNITY_PLUGINS.md](docs/COMMUNITY_PLUGINS.md).
+- **Notebooks as jobs.** The bundled "Run a notebook" plugin runs a Jupyter or Colab notebook from
+  a link, top to bottom, with no browser tab open, and shows what it prints while it runs. Then it
+  serves the executed notebook and the files the notebook saved, for you to open and download.
 - **Command line for scripts and AI agents.** Once you allow it in Settings,
   `colab-playground ctl` reads the accounts, runtimes and usage from the running app as JSON. With
   a second permission it also starts, stops and extends runtimes, runs code on them, forwards their
   ports, refreshes the usage and switches accounts there, and the window shows it as it happens
-  ([how](docs/USAGE.md#control-from-the-command-line)). `colab-playground mcp` offers the same
-  commands to agents that speak MCP ([how](docs/USAGE.md#control-from-an-mcp-client)).
+  ([how](docs/COMMAND_LINE.md)). `colab-playground mcp` offers the same commands to agents that
+  speak MCP ([how](docs/COMMAND_LINE.md#control-from-an-mcp-client)).
 - **Languages and theme.** 简体中文, 繁體中文, 日本語, 한국어 and English; light, dark or follow the
   system.
 
@@ -102,8 +111,10 @@ Requirements, backend flags, demo scenarios and where settings are stored:
 
 ## Documentation
 
-- [docs/USAGE.md](docs/USAGE.md): install a release, build and run, demo data, where things are
-  stored.
+- [docs/USAGE.md](docs/USAGE.md): install and update a release, build and run, demo data, where
+  things are stored, closing the window.
+- [docs/COMMAND_LINE.md](docs/COMMAND_LINE.md): controlling the running app from scripts and AI
+  agents with `ctl` and `mcp`.
 - [docs/PLUGINS.md](docs/PLUGINS.md): writing a plugin (manifest, environment, status, security).
 - [docs/COMMUNITY_PLUGINS.md](docs/COMMUNITY_PLUGINS.md): plugins by others, and how to get yours
   listed.

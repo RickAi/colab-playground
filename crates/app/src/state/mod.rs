@@ -10,7 +10,6 @@ mod control;
 mod defaults;
 mod environment;
 mod feedback;
-mod operations;
 mod ops;
 mod plugins;
 mod provision;
@@ -20,6 +19,7 @@ mod sessions;
 mod tunnels;
 mod updates;
 mod usage;
+mod window;
 
 use std::sync::Arc;
 
@@ -43,6 +43,7 @@ use gpui::{App, AppContext, Context, Entity, FontFallbacks, Global, Task};
 pub use accounts::{
     AccountDialog, AccountRow, AddPhase, RemoveBlock, SignInStatus, account_row, sign_in_status,
 };
+pub use control::{CODE_POLL, ENDED_OPERATIONS_KEPT, OUTPUT_KEPT, RUNNING_CODE_LIMIT};
 pub use defaults::{MIN_DURATION, sanitize};
 pub use environment::{
     Checklist, EnvironmentStep, InstallPhase, InstallState, Step, StepState, checklist,
@@ -51,10 +52,9 @@ pub use environment::{
 pub use feedback::{
     ASK_AGAIN_AFTER, MOST_ASKS, PROJECT_PAGE, READY_BEFORE_ASKING, SPONSOR_PAGE, feedback_page,
 };
-pub use operations::{CODE_POLL, ENDED_OPERATIONS_KEPT, OUTPUT_KEPT, RUNNING_CODE_LIMIT};
 pub use ops::{Op, key_of};
 pub use plugins::{HF_TOKEN, InstallPrompt, RemovePrompt, failed_op, is_git_source};
-pub use provision::{LimitReached, NewSession, ProvisionPhase, ProvisionProgress};
+pub use provision::{LimitReached, NewSession, ProvisionPhase, ProvisionProgress, Start};
 pub use quit::{Billing, QuitPrompt};
 pub use runs::{
     DriveProgress, HF_RESULTS, HfLookup, PluginRun, PluginView, RUN_LOG_LINES_KEPT, RunForm,
@@ -66,6 +66,7 @@ pub use updates::{UPDATE_INTERVAL, UpdateCheck, UpdatePhase, UpdatePrompt, is_ne
 pub use usage::{
     POLL_CHECK, UsageSummary, is_stale as usage_is_stale, stale_note as usage_stale_note, summarize,
 };
+pub use window::{TrayStatus, WindowPlace};
 
 use crate::{
     backend::{self, BackendSource},
@@ -142,9 +143,10 @@ pub struct AppState {
     os_locale: Option<String>,
     language: Language,
     system_mode: Mode,
-    /// Installed CJK families, looked up once at startup.
-    cjk_fonts: Vec<String>,
+    /// Installed CJK families, looked up once off the main thread at startup.
+    cjk_fonts: Option<Vec<String>>,
     font_fallbacks: Option<FontFallbacks>,
+    _font_lookup: Option<Task<()>>,
     toaster: Entity<Toaster>,
     save: Option<Task<()>>,
     open_folder: Option<Task<()>>,
@@ -162,7 +164,13 @@ pub struct AppState {
     _poller: Option<Task<()>>,
     overlay: Option<Overlay>,
     sessions: sessions::SessionsState,
+    /// The New session form.
     new_session: Option<NewSession>,
+    /// Starts under way, and starts that ended in a way the user has not seen.
+    starts: Vec<Start>,
+    /// The start the New session dialog shows instead of the form.
+    shown_start: Option<u64>,
+    next_start: u64,
     plugins: plugins::PluginsState,
     plugin_view: PluginView,
     run_form: Option<RunForm>,
@@ -184,7 +192,8 @@ pub struct AppState {
     /// When an update check last got an answer in this run. Not saved, so every start checks.
     update_answered_at: Option<u64>,
     /// What `colab-playground ctl` started or stopped, and how it went.
-    operations: operations::Operations,
+    operations: control::Operations,
+    window: window::WindowState,
 }
 
 /// A dialog other than the account ones (those are [`AccountDialog`]).
@@ -232,6 +241,14 @@ pub enum InputSlot {
     Health,
     /// A run-form text, secret or model field, by input id.
     Field(String),
+    /// The sign-in code.
+    Code,
+    /// The path of `colab`.
+    ColabPath,
+    /// The path of its Python interpreter.
+    ColabPython,
+    /// The Hugging Face search query.
+    HfQuery,
 }
 
 struct GlobalAppState(Entity<AppState>);
@@ -261,13 +278,6 @@ impl AppState {
         let language = i18n::resolve(loaded.settings.language, options.os_locale.as_deref());
         i18n::install(language, cx);
         let system_mode = Mode::from(cx.window_appearance());
-        let installed = cx.text_system().all_font_names();
-        let cjk_fonts: Vec<String> = Language::ALL
-            .into_iter()
-            .flat_map(platform::cjk_font_candidates)
-            .filter(|family| installed.iter().any(|name| name == family))
-            .map(str::to_owned)
-            .collect();
         let backend = backend::build(
             &options.source,
             &loaded.settings.host_setup(),
@@ -285,8 +295,9 @@ impl AppState {
                 os_locale: options.os_locale,
                 language,
                 system_mode,
-                font_fallbacks: None,
-                cjk_fonts,
+                font_fallbacks: platform::initial_font_fallbacks(language),
+                cjk_fonts: None,
+                _font_lookup: None,
                 toaster: cx.new(|_| Toaster::default()),
                 save: None,
                 open_folder: None,
@@ -305,6 +316,9 @@ impl AppState {
                 overlay: None,
                 sessions: sessions::SessionsState::default(),
                 new_session: None,
+                starts: Vec::new(),
+                shown_start: None,
+                next_start: 0,
                 plugins: plugins::PluginsState::default(),
                 plugin_view: PluginView::default(),
                 run_form: None,
@@ -319,9 +333,10 @@ impl AppState {
                 installed: None,
                 update_attempted_at: None,
                 update_answered_at: None,
-                operations: operations::Operations::default(),
+                operations: control::Operations::default(),
+                window: window::WindowState::default(),
             };
-            state.font_fallbacks = platform::font_fallbacks(language, &state.cjk_fonts);
+            state.load_cjk_fonts(cx);
             state.apply_mode(true, cx);
             if let LoadOutcome::Corrupt { backup, .. } = &loaded.outcome {
                 state.report_reset(backup.as_deref(), cx);
@@ -348,8 +363,8 @@ impl AppState {
             async {}
         })
         .detach();
-        // Cmd+Q (bound with the app menu on macOS only) asks the same question as closing the
-        // window.
+        // Cmd+Q (bound with the app menu on macOS only) asks the same question as every other
+        // way of quitting.
         platform::install_quit(cx);
         cx.on_action(|_: &platform::Quit, cx: &mut App| {
             AppState::global(cx).update(cx, |state, cx| state.request_quit(cx));
@@ -359,6 +374,12 @@ impl AppState {
 
     pub fn global(cx: &App) -> Entity<AppState> {
         cx.global::<GlobalAppState>().0.clone()
+    }
+
+    /// The state, unless the app has not made it yet or is quitting.
+    pub fn try_global(cx: &App) -> Option<Entity<AppState>> {
+        cx.try_global::<GlobalAppState>()
+            .map(|global| global.0.clone())
     }
 
     pub fn route(&self) -> Route {
@@ -416,6 +437,11 @@ impl AppState {
         }
     }
 
+    /// Whether any text-field updates are waiting for the root view.
+    pub fn has_pending_inputs(&self) -> bool {
+        !self.pending_inputs.is_empty()
+    }
+
     /// Text-field contents the root view still has to apply.
     pub fn take_pending_inputs(&mut self) -> Vec<PendingInput> {
         std::mem::take(&mut self.pending_inputs)
@@ -430,7 +456,7 @@ impl AppState {
     /// Why switching or adding an account must wait (a provision or plugin run is tied to
     /// the active account), if it must.
     pub fn account_change_block(&self) -> Option<&'static str> {
-        (self.ops.is_running(Op::Provision) || self.ops.is_running(Op::PluginRun))
+        (self.is_provisioning() || self.ops.is_running(Op::PluginRun))
             .then_some(keys::ACCOUNT_CHANGE_BLOCKED)
     }
 
@@ -545,10 +571,34 @@ impl AppState {
         cx.notify();
     }
 
+    fn load_cjk_fonts(&mut self, cx: &mut Context<Self>) {
+        let text_system = cx.text_system().clone();
+        self._font_lookup = Some(cx.spawn(async move |this, cx| {
+            let cjk_fonts = cx
+                .background_spawn(async move {
+                    let installed = text_system.all_font_names();
+                    platform::installed_cjk_fonts(&installed)
+                })
+                .await;
+            this.update(cx, |state, cx| {
+                let fallbacks = platform::font_fallbacks(state.language, &cjk_fonts);
+                state.cjk_fonts = Some(cjk_fonts);
+                if state.font_fallbacks != fallbacks {
+                    state.font_fallbacks = fallbacks;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
     fn apply_language(&mut self, cx: &mut Context<Self>) {
         let language = i18n::resolve(self.settings.language, self.os_locale.as_deref());
         self.language = language;
-        self.font_fallbacks = platform::font_fallbacks(language, &self.cjk_fonts);
+        self.font_fallbacks = match &self.cjk_fonts {
+            Some(cjk_fonts) => platform::font_fallbacks(language, cjk_fonts),
+            None => platform::initial_font_fallbacks(language),
+        };
         if i18n::current(cx) != language {
             i18n::set_language(language, cx);
         }

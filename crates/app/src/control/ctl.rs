@@ -24,7 +24,7 @@ use super::{
     StopArgs, SwitchAccountArgs, endpoint_file, kind_name, owner::ANSWER_TIMEOUT, state_dir,
 };
 use super::{ExecArgs, MAX_CODE_BYTES};
-use crate::backend::{BackendError, BackendKind, Build};
+use crate::backend::{BackendError, Build, resolve_flavor};
 use colab_playground_core::backend::CodeLanguage;
 
 /// Windows retries a refused loopback connection for about two seconds before it reports the
@@ -62,10 +62,61 @@ const ACCOUNT: &str = "an account: its email or id, as `accounts` lists them";
 const LOCAL_PORT: &str = "the port on this computer that the forward listens on";
 const OPERATION_ID: &str = "the operation's id, as the command that began it answered";
 const CODE: &str = "code to run: --code <code>, or --file <path> (- for standard input)";
-const NAME_RULE: &str =
-    "a session name: 1 to 63 letters, digits, '.', '_' or '-', starting with a letter or digit";
-const PORT_RULE: &str = "a port number from 1 to 65535";
-const HEALTH_RULE: &str = "a path that starts with '/' and has no spaces";
+
+// The values an argument takes, in words. A check says them when it refuses a value, and an MCP
+// tool says them where it describes the argument, so what a tool says it takes is what is checked.
+
+/// What a session name is made of, as core's `validate_session_name` checks it.
+pub(super) const NAME_RULE: &str =
+    "1 to 63 letters, digits, '.', '_' or '-', starting with a letter or digit";
+pub(super) const PORT_RULE: &str = "a port number from 1 to 65535";
+pub(super) const HEALTH_RULE: &str =
+    "a path that starts with '/' and has no spaces, such as /health";
+
+pub(super) fn hardware_rule() -> String {
+    format!("one of {}", hardware_choices(", "))
+}
+
+pub(super) fn runtime_port_rule() -> String {
+    format!("{PORT_RULE} other than {RESERVED_VM_PORT}, which Colab keeps")
+}
+
+/// What a command takes besides the backend flags, in the order its usage shows it. The MCP
+/// tool of each command takes the same arguments under the same names, with `_` for `-`, but
+/// for the flags of `exec` that a tool call has no use for (a file, a flag for a language); a
+/// test in `mcp.rs` holds the two together.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Takes {
+    /// The word after the command, for one that acts on something: its name in the usage
+    /// (`<runtime>`), and what it is, for the error that it is missing.
+    pub target: Option<(&'static str, &'static str)>,
+    pub flags: &'static [&'static str],
+}
+
+pub(super) fn takes(command: &str) -> Takes {
+    let runtime = Some(("runtime", RUNTIME));
+    let id = Some(("id", OPERATION_ID));
+    let (target, flags): (_, &'static [&'static str]) = match command {
+        "start" => (None, &["--hardware", "--name", "--yes"]),
+        "stop" | "extend" | "set-auto-stop" => (runtime, &["--account", "--yes"]),
+        "forward" => (
+            runtime,
+            &["--port", "--local-port", "--health", "--account", "--yes"],
+        ),
+        "close-forward" => (Some(("local-port", LOCAL_PORT)), &["--yes"]),
+        "refresh" => (None, &["--yes"]),
+        "switch-account" => (Some(("account", ACCOUNT)), &["--yes"]),
+        "operation" => (id, &["--wait"]),
+        "cancel" => (id, &["--yes"]),
+        "exec" => (
+            runtime,
+            &["--code", "--file", "--bash", "--account", "--yes"],
+        ),
+        // The commands that read take nothing.
+        _ => (None, &[]),
+    };
+    Takes { target, flags }
+}
 
 /// A checked `ctl` command line.
 #[derive(Clone, Debug, PartialEq)]
@@ -176,18 +227,18 @@ pub fn usage() -> String {
         "usage: colab-playground ctl <command> {backends}
   status | accounts | sessions | usage
   start [--hardware <{hardware}>] [--name <name>] [--yes]
-  stop <runtime> [--account <email>] [--yes]
-  extend <runtime> [--account <email>] [--yes]
+  stop <runtime> [--account <account>] [--yes]
+  extend <runtime> [--account <account>] [--yes]
   forward <runtime> [--port <port>] [--local-port <port>] [--health <path>]
-          [--account <email>] [--yes]
+          [--account <account>] [--yes]
   close-forward <local-port> [--yes]
-  set-auto-stop <runtime> [--account <email>] [--yes]
+  set-auto-stop <runtime> [--account <account>] [--yes]
   refresh [--yes]
   switch-account <account> [--yes]
   operation <id> [--wait <seconds>]
   cancel <id> [--yes]
-  exec <runtime> (--code <code> | --file <path|->) [--bash] [--account <email>]
-       [--yes]
+  exec <runtime> (--code <code> | --file <path|->) [--bash]
+       [--account <account>] [--yes]
 Prints the running Colab Playground's answer as one line of JSON. It must allow control from
 the command line (Settings); the commands that take --yes need it to allow changes too, and
 without --yes they change nothing and answer with what they would do. <runtime> is a session
@@ -219,7 +270,7 @@ pub(super) fn check_hardware(flag: &'static str, value: &str) -> Result<Accelera
     Accelerator::from_label(value).ok_or_else(|| CtlError::InvalidValue {
         flag,
         value: value.to_owned(),
-        expected: format!("one of {}", hardware_choices(", ")),
+        expected: hardware_rule(),
     })
 }
 
@@ -227,7 +278,7 @@ pub(super) fn check_name(flag: &'static str, value: &str) -> Result<(), CtlError
     validate_session_name(value).map_err(|_| CtlError::InvalidValue {
         flag,
         value: value.to_owned(),
-        expected: NAME_RULE.to_owned(),
+        expected: format!("a session name: {NAME_RULE}"),
     })
 }
 
@@ -246,7 +297,7 @@ pub(super) fn check_seconds(flag: &'static str, value: &str) -> Result<Duration,
 
 /// A port on the runtime, where 8080 is Colab's own.
 pub(super) fn check_runtime_port(flag: &'static str, value: &str) -> Result<u16, CtlError> {
-    let expected = format!("{PORT_RULE} other than {RESERVED_VM_PORT}, which Colab keeps");
+    let expected = runtime_port_rule();
     match port(flag, value, &expected)? {
         RESERVED_VM_PORT => Err(CtlError::InvalidValue {
             flag,
@@ -268,6 +319,11 @@ pub(super) fn check_health(flag: &'static str, value: &str) -> Result<(), CtlErr
         value: value.to_owned(),
         expected: HEALTH_RULE.to_owned(),
     })
+}
+
+/// The code that [`check_code`] takes, in words.
+pub(super) fn code_rule() -> String {
+    format!("at most {MAX_CODE_BYTES} bytes of text, not all blank")
 }
 
 /// Code to run, as read from `source`: at most [`MAX_CODE_BYTES`] of UTF-8 text, not all blank.
@@ -326,6 +382,12 @@ pub fn parse_args<S: AsRef<str>>(
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
             _ => (arg, None),
         };
+        // Stores a flag's value and counts the flag as given, for the check against the command.
+        let mut value = |flag: &'static str, slot: &mut Option<_>| {
+            *slot = Some(value_of(flag, inline, &mut rest)?);
+            given.push(flag);
+            Ok::<_, CtlError>(())
+        };
         match (flag, inline) {
             ("--mock", None) => backends.push("--mock"),
             ("--real", None) => backends.push("--real"),
@@ -334,42 +396,15 @@ pub fn parse_args<S: AsRef<str>>(
                 yes = true;
                 given.push("--yes");
             }
-            ("--hardware", _) => {
-                hardware = Some(value_of("--hardware", inline, &mut rest)?);
-                given.push("--hardware");
-            }
-            ("--name", _) => {
-                name = Some(value_of("--name", inline, &mut rest)?);
-                given.push("--name");
-            }
-            ("--account", _) => {
-                account = Some(value_of("--account", inline, &mut rest)?);
-                given.push("--account");
-            }
-            ("--wait", _) => {
-                wait = Some(value_of("--wait", inline, &mut rest)?);
-                given.push("--wait");
-            }
-            ("--port", _) => {
-                remote_port = Some(value_of("--port", inline, &mut rest)?);
-                given.push("--port");
-            }
-            ("--local-port", _) => {
-                local_port = Some(value_of("--local-port", inline, &mut rest)?);
-                given.push("--local-port");
-            }
-            ("--health", _) => {
-                health = Some(value_of("--health", inline, &mut rest)?);
-                given.push("--health");
-            }
-            ("--code", _) => {
-                code = Some(value_of("--code", inline, &mut rest)?);
-                given.push("--code");
-            }
-            ("--file", _) => {
-                file = Some(value_of("--file", inline, &mut rest)?);
-                given.push("--file");
-            }
+            ("--hardware", _) => value("--hardware", &mut hardware)?,
+            ("--name", _) => value("--name", &mut name)?,
+            ("--account", _) => value("--account", &mut account)?,
+            ("--wait", _) => value("--wait", &mut wait)?,
+            ("--port", _) => value("--port", &mut remote_port)?,
+            ("--local-port", _) => value("--local-port", &mut local_port)?,
+            ("--health", _) => value("--health", &mut health)?,
+            ("--code", _) => value("--code", &mut code)?,
+            ("--file", _) => value("--file", &mut file)?,
             ("--bash", None) => {
                 bash = true;
                 given.push("--bash");
@@ -392,26 +427,9 @@ pub fn parse_args<S: AsRef<str>>(
                 .ok_or_else(|| CtlError::UnknownArgument((*word).to_owned()))?,
         ),
     };
-    let (takes, target): (&[&str], Option<&'static str>) = match command {
-        Some("start") => (&["--yes", "--hardware", "--name"], None),
-        Some("stop" | "extend" | "set-auto-stop") => (&["--yes", "--account"], Some(RUNTIME)),
-        Some("forward") => (
-            &["--yes", "--account", "--port", "--local-port", "--health"],
-            Some(RUNTIME),
-        ),
-        Some("close-forward") => (&["--yes"], Some(LOCAL_PORT)),
-        Some("refresh") => (&["--yes"], None),
-        Some("switch-account") => (&["--yes"], Some(ACCOUNT)),
-        Some("operation") => (&["--wait"], Some(OPERATION_ID)),
-        Some("cancel") => (&["--yes"], Some(OPERATION_ID)),
-        Some("exec") => (
-            &["--yes", "--account", "--code", "--file", "--bash"],
-            Some(RUNTIME),
-        ),
-        _ => (&[], None),
-    };
+    let Takes { target, flags } = command.map(takes).unwrap_or_default();
     if let Some(command) = command {
-        if let Some(flag) = given.iter().find(|flag| !takes.contains(flag)) {
+        if let Some(flag) = given.iter().find(|flag| !flags.contains(flag)) {
             return Err(CtlError::NotForCommand { flag, command });
         }
         let extra = words.get(if target.is_some() { 2 } else { 1 });
@@ -445,7 +463,7 @@ pub fn parse_args<S: AsRef<str>>(
     }
     let command = command.ok_or(CtlError::MissingCommand)?;
     let target = match target {
-        Some(what) => Some(
+        Some((_, what)) => Some(
             words
                 .get(1)
                 .map(|word| (*word).to_owned())
@@ -455,7 +473,7 @@ pub fn parse_args<S: AsRef<str>>(
     };
     // Before `exec` reads its code: a command line refused for its backend never waits on
     // standard input.
-    let kind = BackendKind::resolve(&backends, env, build).map_err(CtlError::Backend)?;
+    let flavor = resolve_flavor(&backends, env, build).map_err(CtlError::Backend)?;
     let command = match (command, target) {
         ("start", _) => Command::Start(StartArgs {
             accelerator,
@@ -514,7 +532,7 @@ pub fn parse_args<S: AsRef<str>>(
     };
     Ok(Some(CtlArgs {
         command,
-        flavor: kind.flavor(),
+        flavor,
         wait,
     }))
 }
@@ -769,7 +787,7 @@ mod tests {
 
     use colab_playground_core::{backend::BackendKind as Flavor, sessions::Accelerator};
 
-    use super::{CtlArgs, CtlError, parse_args, request, run, wait_for};
+    use super::{COMMANDS, CtlArgs, CtlError, parse_args, request, run, takes, usage, wait_for};
     use crate::{
         backend::{BackendError, Build},
         control::{
@@ -1275,6 +1293,48 @@ mod tests {
             asked.load(std::sync::atomic::Ordering::SeqCst) > 1,
             "asked again while it waited, one short request at a time"
         );
+    }
+
+    #[test]
+    fn the_usage_shows_what_each_command_takes() {
+        // How each command is called, one to a line: a long one goes on below it, indented
+        // further, and the commands that take nothing share one line.
+        let usage = usage();
+        let mut shown: Vec<String> = Vec::new();
+        for line in usage.lines().skip(1) {
+            let Some(rest) = line.strip_prefix("  ") else {
+                break;
+            };
+            if rest.starts_with(' ') {
+                let entry = shown.last_mut().expect("a command line to go on with");
+                entry.push(' ');
+                entry.push_str(rest.trim());
+            } else if rest.contains(['<', '[', '(']) {
+                shown.push(rest.to_owned());
+            } else {
+                shown.extend(rest.split(" | ").map(str::to_owned));
+            }
+        }
+        let mut listed = Vec::new();
+        for entry in &shown {
+            let mut words = entry.split_whitespace();
+            let command = words.next().expect("a command");
+            let words: Vec<&str> = words.collect();
+            let target = words
+                .first()
+                .and_then(|word| word.strip_prefix('<')?.strip_suffix('>'));
+            let flags: Vec<&str> = words
+                .iter()
+                .map(|word| word.trim_start_matches(['[', '(']))
+                .filter(|word| word.starts_with("--"))
+                .map(|word| word.trim_end_matches([']', ')']))
+                .collect();
+            let parsed = takes(command);
+            assert_eq!(target, parsed.target.map(|(name, _)| name), "{entry}");
+            assert_eq!(flags, parsed.flags, "{entry}");
+            listed.push(command);
+        }
+        assert_eq!(listed, COMMANDS, "in the order of COMMANDS");
     }
 
     #[test]

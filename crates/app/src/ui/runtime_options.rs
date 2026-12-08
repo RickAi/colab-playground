@@ -172,6 +172,16 @@ impl Controls<'_> {
         self.duration_limit("idle_timeout", "idle", value, START_IDLE, set)
     }
 
+    /// How long to wait for a free machine. Zero is a value here, not a missing limit: it
+    /// does not wait.
+    pub fn max_wait(
+        &self,
+        value: Duration,
+        set: impl Fn(Duration, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        DurationField::new(self.id("max-wait"), value, set).into_any_element()
+    }
+
     /// The minimum GPU memory, shown in GiB and kept in MiB.
     pub fn min_vram(
         &self,

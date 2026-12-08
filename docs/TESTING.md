@@ -129,9 +129,13 @@ and Settings → About → Backend must read "Colab CLI".
    as before; then "Stop and end billing".
 10. **Auto-stop with the app closed.** Start a CPU runtime with a 10-minute auto-stop and check
     that "Auto-stop is set on the runtime…" appears again. Quit and choose "Leave running and
-    quit". After the deadline plus 2 minutes the runtime must be gone from the Colab web UI and,
-    after restarting the app, from Sessions. If it is still there 5 minutes past the deadline,
-    stop it by hand: the watchdog did not release it.
+    quit". A minute before the deadline the runtime must still be listed in the Colab web UI. If
+    it is gone sooner, the step is inconclusive: the watchdog may have released it early, or Colab
+    may have ended it ([COLAB_NOTES.md](COLAB_NOTES.md#when-colab-ends-a-runtime)). After the
+    deadline plus 2 minutes it must be gone from the Colab web UI and, after restarting the app,
+    from Sessions. That matches a release by the watchdog without proving one: Colab may have
+    ended the runtime in those minutes too. If it is still there 5 minutes past the deadline, stop
+    it by hand: the watchdog did not release it.
 11. **Google Drive** (CPU runtime). Install from a folder a plugin whose manifest declares
     `needs = ["drive"]` and whose `run.sh` is
     `ls "$PLUGIN_DRIVE_DIR"; echo '{"state": "ready"}' >"$PLUGIN_STATUS_FILE"`. Deploy it on "CPU only"

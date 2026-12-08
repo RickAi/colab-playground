@@ -33,6 +33,8 @@ use crate::{
 
 pub const SWITCH_NOTHING_SELECTOR: &str = "switch-nothing";
 pub const SWITCH_UNMANAGED_UNKNOWN_SELECTOR: &str = "switch-unmanaged-unknown";
+/// Selector of the line saying that Colab may end a runtime the switch leaves running.
+pub const SWITCH_COLAB_MAY_END_SELECTOR: &str = "switch-colab-may-end";
 
 pub fn switch_session_selector(name: &str) -> String {
     format!("switch-session {name}")
@@ -322,10 +324,25 @@ fn impact_list(impact: &SwitchImpact, now: SystemTime, state: &AppState, cx: &Ap
                 tagged(switch_session_selector(&session.name), row)
             }));
     }
+    // Nothing of the app's stays connected to a runtime the switch leaves running (its forwards
+    // close), and Colab may end a runtime that nothing is connected to, with the work on it.
+    // Its "any of them" means the runtimes listed above it, so it needs at least one listed;
+    // runtimes that could not be listed have a warning of their own.
+    let colab_may_end = (!impact.sessions_left_running.is_empty()
+        || impact
+            .unmanaged_left_running
+            .as_ref()
+            .is_some_and(|runtimes| !runtimes.is_empty()))
+    .then(|| {
+        tagged(
+            SWITCH_COLAB_MAY_END_SELECTOR,
+            Paragraph::new(tr(cx, keys::SWITCH_COLAB_MAY_END)),
+        )
+    });
     let Some(unmanaged) = &impact.unmanaged_left_running else {
         return tagged(
             "switch-impact",
-            list.child(tagged(
+            list.children(colab_may_end).child(tagged(
                 SWITCH_UNMANAGED_UNKNOWN_SELECTOR,
                 InlineMessage::new(Severity::Warning, tr(cx, keys::SWITCH_UNMANAGED_UNKNOWN)),
             )),
@@ -349,7 +366,7 @@ fn impact_list(impact: &SwitchImpact, now: SystemTime, state: &AppState, cx: &Ap
                 ))
             }));
     }
-    tagged("switch-impact", list).into_any_element()
+    tagged("switch-impact", list.children(colab_may_end)).into_any_element()
 }
 
 fn remove(

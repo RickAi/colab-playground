@@ -25,7 +25,10 @@ use super::{
     ctl::{self, CtlError, FAILED, MISUSED},
     kind_name, state_dir,
 };
-use crate::backend::{BackendKind, Build};
+use crate::{
+    backend::{Build, resolve_flavor},
+    state::FORWARD_START_PORT,
+};
 
 /// Versions that name themselves on every request, newest first.
 const MODERN_VERSIONS: [&str; 1] = ["2026-07-28"];
@@ -64,11 +67,13 @@ operation to follow with get_operation.";
 
 const RUNTIME: &str = "A session name, a name in the Colab CLI or an endpoint (id.name, the label \
 of a runtime started with the Colab CLI, or id.endpoint in list_runtimes). A runtime opened in the \
-browser has no name: name it by its endpoint.";
+browser has no name: name it by its endpoint";
 const ACCOUNT: &str =
-    "The email or id of the runtime's account, for a name that more than one account has.";
-const OPERATION_ID: &str = "The operation's id, as the tool that began it answered.";
-const YES: &str = "true to do it. Left out or false: change nothing and answer with a preview.";
+    "The email or id of the runtime's account, for a name that more than one account has";
+const ACCOUNT_LEFT_OUT: &str = "the runtime is looked for on every saved account, and a name that \
+more than one runtime has is refused";
+const OPERATION_ID: &str = "The operation's id, as the tool that began it answered";
+const YES: &str = "true to do it, false to change nothing and answer with a preview";
 
 /// How to call `mcp`, printed with an argument error and for `--help`.
 pub fn usage() -> String {
@@ -104,8 +109,9 @@ pub fn parse_args<S: AsRef<str>>(
     if help {
         return Ok(None);
     }
-    let kind = BackendKind::resolve(&backends, env, build).map_err(CtlError::Backend)?;
-    Ok(Some(kind.flavor()))
+    resolve_flavor(&backends, env, build)
+        .map(Some)
+        .map_err(CtlError::Backend)
 }
 
 /// Runs `mcp` with `args` (after `mcp`) until the client closes standard input, and returns the
@@ -599,24 +605,77 @@ enum Effect {
     Runs,
 }
 
-/// The kind of value an argument takes, as its schema tells the client.
+/// The kind of value an argument takes: its schema, and the values it takes in the words of the
+/// check that refuses the others (`ctl`'s, where `ctl` takes the argument too), so what a tool
+/// says of an argument is what it checks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Text,
     Hardware,
+    /// A session name.
+    Name,
+    /// A port on this computer.
     Port,
+    /// A port on the runtime, where a forward goes: never Colab's own, and by default the one
+    /// the app's dialog starts with.
+    RuntimePort,
+    /// A path the app checks through a forward.
+    HealthPath,
     /// Seconds to wait, up to [`MAX_WAIT`].
     Wait,
-    /// What code is written in: `python` or `bash`.
+    /// Code to run.
+    Code,
+    /// What code is written in.
     Language,
     Yes,
+}
+
+impl Kind {
+    fn rule(self) -> Option<String> {
+        match self {
+            Kind::Text | Kind::Yes => None,
+            Kind::Hardware => Some(ctl::hardware_rule()),
+            Kind::Name => Some(ctl::NAME_RULE.to_owned()),
+            Kind::Port => Some(ctl::PORT_RULE.to_owned()),
+            Kind::RuntimePort => Some(ctl::runtime_port_rule()),
+            Kind::HealthPath => Some(ctl::HEALTH_RULE.to_owned()),
+            Kind::Wait => Some(wait_rule()),
+            Kind::Code => Some(ctl::code_rule()),
+            Kind::Language => Some(language_rule()),
+        }
+    }
+
+    /// What the app takes when the argument is left out, where that is one value.
+    fn default(self) -> Option<Value> {
+        match self {
+            Kind::RuntimePort => Some(FORWARD_START_PORT.into()),
+            Kind::Language => Some(CodeLanguage::default().as_str().into()),
+            Kind::Yes => Some(false.into()),
+            _ => None,
+        }
+    }
+}
+
+/// `get_operation` waits less than `ctl operation --wait` may.
+fn wait_rule() -> String {
+    format!("a number of seconds up to {}", MAX_WAIT.as_secs())
+}
+
+/// `ctl exec` picks Bash with a flag of its own, where `run_code` takes a name.
+fn language_rule() -> String {
+    let names: Vec<&str> = CodeLanguage::ALL.map(CodeLanguage::as_str).to_vec();
+    names.join(" or ")
 }
 
 struct Param {
     name: &'static str,
     kind: Kind,
     required: bool,
-    description: &'static str,
+    /// What it is. Its description goes on with the values its kind takes and what it is when
+    /// left out.
+    about: &'static str,
+    /// What it is when left out, for a kind without a default.
+    left_out: Option<&'static str>,
 }
 
 /// One tool: what a client is told about it, and how its arguments become a command.
@@ -688,22 +747,44 @@ impl Tool {
 impl Param {
     fn schema(&self) -> Value {
         let mut schema = match self.kind {
-            Kind::Text => json!({ "type": "string" }),
+            Kind::Text | Kind::Name | Kind::HealthPath | Kind::Code => json!({ "type": "string" }),
             Kind::Hardware => json!({
                 "type": "string",
                 "enum": ctl::hardware_labels().collect::<Vec<_>>(),
             }),
-            Kind::Port => json!({ "type": "integer", "minimum": 1, "maximum": u16::MAX }),
+            Kind::Port | Kind::RuntimePort => {
+                json!({ "type": "integer", "minimum": 1, "maximum": u16::MAX })
+            }
             Kind::Wait => json!({ "type": "number", "minimum": 0, "maximum": MAX_WAIT.as_secs() }),
             Kind::Language => json!({
                 "type": "string",
-                "enum": ["python", "bash"],
-                "default": "python",
+                "enum": CodeLanguage::ALL.map(CodeLanguage::as_str),
             }),
-            Kind::Yes => json!({ "type": "boolean", "default": false }),
+            Kind::Yes => json!({ "type": "boolean" }),
         };
-        schema["description"] = self.description.into();
+        if let Some(default) = self.kind.default() {
+            schema["default"] = default;
+        }
+        schema["description"] = self.description().into();
         schema
+    }
+
+    fn description(&self) -> String {
+        let mut text = self.about.to_owned();
+        if let Some(rule) = self.kind.rule() {
+            text = format!("{text}: {rule}");
+        }
+        text.push('.');
+        let left_out = match (self.left_out, self.kind.default()) {
+            (Some(left_out), _) => Some(left_out.to_owned()),
+            (None, Some(Value::String(default))) => Some(default),
+            (None, Some(default)) => Some(default.to_string()),
+            (None, None) => None,
+        };
+        if let Some(left_out) = left_out {
+            text = format!("{text} Left out: {left_out}.");
+        }
+        text
     }
 }
 
@@ -773,19 +854,35 @@ fn shown(error: CtlError) -> String {
     error.to_string()
 }
 
-const fn param(name: &'static str, kind: Kind, required: bool, description: &'static str) -> Param {
+const fn required(name: &'static str, kind: Kind, about: &'static str) -> Param {
     Param {
         name,
         kind,
-        required,
-        description,
+        required: true,
+        about,
+        left_out: None,
     }
 }
 
-const YES_PARAM: Param = param("yes", Kind::Yes, false, YES);
-const RUNTIME_PARAM: Param = param("runtime", Kind::Text, true, RUNTIME);
-const ACCOUNT_PARAM: Param = param("account", Kind::Text, false, ACCOUNT);
-const ID_PARAM: Param = param("id", Kind::Text, true, OPERATION_ID);
+const fn optional(
+    name: &'static str,
+    kind: Kind,
+    about: &'static str,
+    left_out: Option<&'static str>,
+) -> Param {
+    Param {
+        name,
+        kind,
+        required: false,
+        about,
+        left_out,
+    }
+}
+
+const YES_PARAM: Param = optional("yes", Kind::Yes, YES, None);
+const RUNTIME_PARAM: Param = required("runtime", Kind::Text, RUNTIME);
+const ACCOUNT_PARAM: Param = optional("account", Kind::Text, ACCOUNT, Some(ACCOUNT_LEFT_OUT));
+const ID_PARAM: Param = required("id", Kind::Text, OPERATION_ID);
 
 /// The tools, one for each command `ctl` offers, in the order its usage lists them.
 const TOOLS: [Tool; 15] = [
@@ -833,23 +930,22 @@ leaves out.",
         description: "Starts a Colab runtime on the active account. It bills compute units until \
 it stops. The app's Defaults fill in everything not given here, including the auto-stop, \
 spending cap and other limits, which no argument changes. Without yes: true it starts nothing \
-and answers with a preview: the hardware, the estimated rate and when it would stop on its own. \
+and answers with a preview: the hardware, the estimated rate of each card it can get and when it \
+would stop on its own. \
 With yes: true it answers at once with an operation; follow it with get_operation.",
         effect: Effect::Adds,
         params: &[
-            param(
+            optional(
                 "hardware",
                 Kind::Hardware,
-                false,
-                "CPU, or the GPU or TPU to ask Colab for. Left out: the hardware in the app's \
-Defaults.",
+                "The hardware to ask Colab for",
+                Some("the hardware in the app's Defaults"),
             ),
-            param(
+            optional(
                 "name",
-                Kind::Text,
-                false,
-                "The session name: 1 to 63 letters, digits, '.', '_' or '-', starting with a \
-letter or digit. Left out: a name is made up, and a start after a preview uses the one it showed.",
+                Kind::Name,
+                "The session name",
+                Some("a name is made up, and a start after a preview uses the one it showed"),
             ),
             YES_PARAM,
         ],
@@ -911,29 +1007,25 @@ a preview.",
         name: "forward_port",
         title: "Forward a port",
         description: "Forwards a port of a runtime on the active account to this computer, \
-where it answers on 127.0.0.1. Without yes: true it opens nothing and answers with a preview that \
+where it answers on 127.0.0.1. A runtime without a session name, such as one opened in the \
+browser, cannot be forwarded. Without yes: true it opens nothing and answers with a preview that \
 includes the local URL. With yes: true it answers with an operation that ends once the forward is \
-up or has failed.",
+up or has failed, or as cancelled when the forward is closed before that.",
         effect: Effect::Adds,
         params: &[
             RUNTIME_PARAM,
-            param(
-                "port",
-                Kind::Port,
-                false,
-                "The port on the runtime. Left out: 8000. Never 8080, which Colab keeps.",
-            ),
-            param(
+            optional("port", Kind::RuntimePort, "The port on the runtime", None),
+            optional(
                 "local_port",
                 Kind::Port,
-                false,
-                "The port on this computer. Left out: the same number as on the runtime.",
+                "The port on this computer",
+                Some("the same number as on the runtime"),
             ),
-            param(
+            optional(
                 "health",
-                Kind::Text,
-                false,
-                "A path the app checks through the forward, such as /health.",
+                Kind::HealthPath,
+                "The path the app checks through the forward",
+                Some("no path is checked"),
             ),
             ACCOUNT_PARAM,
             YES_PARAM,
@@ -968,16 +1060,15 @@ up or has failed.",
     Tool {
         name: "close_forward",
         title: "Close forward",
-        description: "Closes the port forward that listens on a port of this computer. Its \
-runtime keeps running and billing. Without yes: true it closes nothing and answers with a \
-preview.",
+        description: "Closes the port forward that listens on a port of this computer, or \
+clears one there that failed. Its runtime keeps running and billing. Without yes: true it closes \
+nothing and answers with a preview.",
         effect: Effect::Ends,
         params: &[
-            param(
+            required(
                 "local_port",
                 Kind::Port,
-                true,
-                "The port on this computer that the forward listens on.",
+                "The port on this computer that the forward listens on",
             ),
             YES_PARAM,
         ],
@@ -1034,11 +1125,10 @@ that run_code runs there keeps running but is no longer followed. Without yes: t
 nothing and answers with a preview of what closes and what keeps running.",
         effect: Effect::Ends,
         params: &[
-            param(
+            required(
                 "account",
                 Kind::Text,
-                true,
-                "The email or id of a saved account, as list_accounts lists them.",
+                "The email or id of a saved account, as list_accounts lists them",
             ),
             YES_PARAM,
         ],
@@ -1054,17 +1144,17 @@ nothing and answers with a preview of what closes and what keeps running.",
         name: "get_operation",
         title: "Follow an operation",
         description: "How a change begun by another tool is going: running, succeeded, failed \
-or cancelled, with a start's progress and outcome, or the output and exit code of code that \
-run_code runs. With wait, it first waits up to that many seconds for the operation to end; still \
-running after the wait is not a failure.",
+or cancelled, with a start's progress, the outcome of a start, an extension or a new auto-stop, \
+and the output and exit code of code that run_code runs. With wait, it first waits up to that \
+many seconds for the operation to end; still running after the wait is not a failure.",
         effect: Effect::Reads,
         params: &[
             ID_PARAM,
-            param(
+            optional(
                 "wait",
                 Kind::Wait,
-                false,
-                "Seconds to wait for the operation to end, at most 30. Left out: answer at once.",
+                "How long to wait for the operation to end",
+                Some("answer at once"),
             ),
         ],
         build: |arguments| {
@@ -1076,7 +1166,7 @@ running after the wait is not a failure.",
                     _ => Err(CtlError::InvalidValue {
                         flag: "wait",
                         value,
-                        expected: format!("a number of seconds up to {}", MAX_WAIT.as_secs()),
+                        expected: wait_rule(),
                     }),
                 })
                 .transpose()
@@ -1091,11 +1181,12 @@ running after the wait is not a failure.",
         name: "cancel_operation",
         title: "Cancel a start or stop code",
         description: "Cancels a runtime start that is still under way and gives back anything \
-it got, or stops code that run_code runs. Only a start or code can be cancelled. Without yes: \
-true it cancels nothing and answers with a preview. With yes: true it answers at once; follow it \
-with get_operation: a start ends cancelled once nothing it got is left billing, or failed with \
-orphan_suspected if a runtime could not be given back. That runtime may still bill: find it with \
-list_runtimes and stop it with stop_runtime.",
+it got, or stops code that run_code runs. Only a start or code can be cancelled; a forward that \
+is still coming up ends when close_forward closes it. Without yes: true it cancels nothing and \
+answers with a preview. With yes: true it answers at once; follow it with get_operation: a start \
+ends cancelled once nothing it got is left billing, or failed with orphan_suspected if a runtime \
+could not be given back. That runtime may still bill: find it with list_runtimes and stop it \
+with stop_runtime.",
         effect: Effect::Ends,
         params: &[ID_PARAM, YES_PARAM],
         build: |arguments| {
@@ -1117,17 +1208,12 @@ read so far and, once the code ends, its exit code; cancel_operation stops it.",
         effect: Effect::Runs,
         params: &[
             RUNTIME_PARAM,
-            param(
-                "code",
-                Kind::Text,
-                true,
-                "The code to run, at most 256 KiB.",
-            ),
-            param(
+            required("code", Kind::Code, "The code to run"),
+            optional(
                 "language",
                 Kind::Language,
-                false,
-                "What the code is written in. Left out: python.",
+                "What the code is written in",
+                None,
             ),
             ACCOUNT_PARAM,
             YES_PARAM,
@@ -1136,10 +1222,12 @@ read so far and, once the code ends, its exit code; cancel_operation stops it.",
             let runtime = arguments.required_text("runtime")?;
             let code = arguments.required_text("code")?;
             let code = ctl::check_code("code", code.into_bytes()).map_err(shown)?;
-            let language = match arguments.text("language")?.as_deref() {
-                None | Some("python") => CodeLanguage::Python,
-                Some("bash") => CodeLanguage::Bash,
-                Some(other) => return Err(format!("language {other:?} is not python or bash")),
+            let language = match arguments.text("language")? {
+                None => CodeLanguage::default(),
+                Some(name) => CodeLanguage::ALL
+                    .into_iter()
+                    .find(|language| language.as_str() == name)
+                    .ok_or_else(|| format!("language {name:?} is not {}", language_rule()))?,
             };
             Ok(Command::Exec(ExecArgs {
                 runtime,
@@ -1158,6 +1246,7 @@ mod tests {
     use std::{
         cell::RefCell,
         io::{self, BufReader, Read},
+        iter,
         rc::Rc,
         sync::mpsc,
         time::Duration,
@@ -1170,8 +1259,8 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{
-        Call, Command, Effect, LEGACY_VERSIONS, MAX_WAIT, MODERN_VERSIONS, Server, TOOLS,
-        parse_args, serve,
+        Call, Command, Effect, FORWARD_START_PORT, Kind, LEGACY_VERSIONS, MAX_WAIT,
+        MODERN_VERSIONS, Server, TOOLS, Tool, parse_args, serve,
     };
     use crate::{
         backend::{BackendError, Build},
@@ -1515,6 +1604,181 @@ mod tests {
         assert_eq!(commands, offered, "every command of ctl has a tool");
     }
 
+    /// Each tool, with the `ctl` command it runs.
+    fn tools_and_commands() -> Vec<(&'static Tool, &'static str)> {
+        let calls = calls();
+        TOOLS
+            .iter()
+            .map(|tool| {
+                let (.., call) = calls
+                    .iter()
+                    .find(|(name, ..)| *name == tool.name)
+                    .expect("a call of every tool");
+                (tool, call.command.name())
+            })
+            .collect()
+    }
+
+    /// The argument of a tool that a flag of its `ctl` command gives.
+    fn tool_argument(command: &str, flag: &str) -> String {
+        match (command, flag) {
+            // `ctl exec` takes code from a file too, and picks Bash with a flag of its own.
+            ("exec", "--file") => "code".to_owned(),
+            ("exec", "--bash") => "language".to_owned(),
+            _ => flag.trim_start_matches("--").replace('-', "_"),
+        }
+    }
+
+    #[test]
+    fn every_tool_takes_the_arguments_of_its_command_under_the_same_names() {
+        for (tool, command) in tools_and_commands() {
+            let takes = ctl::takes(command);
+            let mut expected: Vec<String> = takes
+                .target
+                .map(|(name, _)| name.replace('-', "_"))
+                .into_iter()
+                .collect();
+            for flag in takes.flags {
+                let argument = tool_argument(command, flag);
+                if expected.last() != Some(&argument) {
+                    expected.push(argument);
+                }
+            }
+            let params: Vec<&str> = tool.params.iter().map(|param| param.name).collect();
+            assert_eq!(params, expected, "{} runs ctl {command}", tool.name);
+        }
+    }
+
+    /// The `ctl` command line that asks what a call of the tool of `command` with `arguments`
+    /// asks; `None` when no command line can.
+    fn ctl_line(command: &str, arguments: &Map<String, Value>) -> Option<Vec<String>> {
+        let target = ctl::takes(command)
+            .target
+            .map(|(name, _)| name.replace('-', "_"));
+        let mut line = vec![command.to_owned()];
+        for (name, value) in arguments {
+            if Some(name) != target.as_ref() {
+                line.extend(ctl_words(name, value)?);
+            }
+        }
+        line.extend(target.and_then(|target| arguments.get(&target)).map(word));
+        Some(line)
+    }
+
+    /// The flags of a `ctl` command line that give the tool's argument `name` a `value`; `None`
+    /// for a value that no command line gives.
+    fn ctl_words(name: &str, value: &Value) -> Option<Vec<String>> {
+        match (name, value) {
+            ("yes", Value::Bool(yes)) => {
+                Some(yes.then(|| "--yes".to_owned()).into_iter().collect())
+            }
+            ("language", Value::String(name)) => {
+                let language = CodeLanguage::ALL
+                    .into_iter()
+                    .find(|language| language.as_str() == name)?;
+                // So every language a tool offers can be asked for on the command line too.
+                Some(match language {
+                    CodeLanguage::Python => vec![],
+                    CodeLanguage::Bash => vec!["--bash".to_owned()],
+                })
+            }
+            (_, value) => Some(vec![format!("--{}", name.replace('_', "-")), word(value)]),
+        }
+    }
+
+    /// A value as `ctl` is given it.
+    fn word(value: &Value) -> String {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned)
+    }
+
+    #[test]
+    fn a_tool_takes_and_refuses_what_its_command_takes_and_refuses() {
+        // Values on both sides of each check's edges, a good one first. No wait longer than
+        // MAX_WAIT: only a tool call refuses one.
+        let tries = |kind: Kind| -> Vec<Value> {
+            match kind {
+                Kind::Text => vec![json!("t4-91c2")],
+                Kind::Hardware => vec![json!("T4"), json!("cpu"), json!("B200"), json!("")],
+                Kind::Name => vec![
+                    json!("train-1"),
+                    json!("x".repeat(63)),
+                    json!("x".repeat(64)),
+                    json!("-train"),
+                    json!("has space"),
+                ],
+                Kind::Port | Kind::RuntimePort => vec![
+                    json!(8000),
+                    json!(1),
+                    json!(8080),
+                    json!(65535),
+                    json!(0),
+                    json!(65536),
+                    json!(80.5),
+                    json!("http"),
+                ],
+                Kind::HealthPath => vec![json!("/health"), json!("health"), json!("/a b")],
+                Kind::Wait => vec![
+                    json!(2.5),
+                    json!(0),
+                    json!(MAX_WAIT.as_secs()),
+                    json!(-1),
+                    json!("soon"),
+                ],
+                Kind::Code => vec![
+                    json!("print(1)"),
+                    json!(" \n"),
+                    json!("#".repeat(MAX_CODE_BYTES)),
+                    json!("#".repeat(MAX_CODE_BYTES + 1)),
+                ],
+                Kind::Language => CodeLanguage::ALL
+                    .iter()
+                    .map(|language| json!(language.as_str()))
+                    .chain([json!("ruby")])
+                    .collect(),
+                Kind::Yes => vec![json!(true), json!(false)],
+            }
+        };
+        for (tool, command) in tools_and_commands() {
+            for param in tool.params {
+                let left_out = None;
+                for value in iter::once(left_out).chain(tries(param.kind).into_iter().map(Some)) {
+                    let mut arguments: Map<String, Value> = tool
+                        .params
+                        .iter()
+                        .filter(|other| other.required && other.name != param.name)
+                        .map(|other| (other.name.to_owned(), tries(other.kind)[0].clone()))
+                        .collect();
+                    if let Some(value) = &value {
+                        arguments.insert(param.name.to_owned(), value.clone());
+                    }
+                    let by_tool = tool
+                        .call(arguments.clone())
+                        .map(|call| (call.command, call.wait));
+                    let Some(line) = ctl_line(command, &arguments) else {
+                        assert!(by_tool.is_err(), "{} {arguments:?}", tool.name);
+                        continue;
+                    };
+                    let by_ctl = ctl::parse_args(&line, None, DEBUG).map(|parsed| {
+                        let parsed = parsed.expect("not --help");
+                        (parsed.command, parsed.wait)
+                    });
+                    match (&by_tool, &by_ctl) {
+                        (Ok(asked), Ok(as_ctl)) => {
+                            assert_eq!(asked, as_ctl, "{} {arguments:?}", tool.name);
+                        }
+                        (Err(_), Err(_)) => {}
+                        _ => panic!(
+                            "{} {arguments:?}: {by_tool:?}, but ctl {line:?}: {by_ctl:?}",
+                            tool.name
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn arguments_are_checked_as_ctl_checks_them_and_nothing_is_asked_otherwise() {
         for (tool, arguments, says) in [
@@ -1785,6 +2049,77 @@ mod tests {
             listed.get("resultType").is_none() && listed.get("ttlMs").is_none(),
             "a legacy answer carries nothing modern"
         );
+    }
+
+    #[test]
+    fn an_argument_is_described_with_what_its_check_takes_and_what_the_app_uses_without_it() {
+        let listed = TOOLS.map(|tool| tool.describe());
+        let argument = |tool: &str, name: &str| {
+            listed
+                .iter()
+                .find(|listed| listed["name"] == tool)
+                .map(|listed| listed["inputSchema"]["properties"][name].clone())
+                .unwrap_or_else(|| panic!("{tool} is listed"))
+        };
+        let described = |argument: &Value| {
+            argument["description"]
+                .as_str()
+                .expect("described")
+                .to_owned()
+        };
+
+        let port = argument("forward_port", "port");
+        assert_eq!(
+            port["default"], FORWARD_START_PORT,
+            "where the app's dialog starts"
+        );
+        assert_eq!(
+            described(&port),
+            format!(
+                "The port on the runtime: a port number from 1 to 65535 other than 8080, which \
+                 Colab keeps. Left out: {FORWARD_START_PORT}."
+            )
+        );
+        let name = described(&argument("start_runtime", "name"));
+        assert!(
+            name.starts_with(&format!("The session name: {}. Left out: ", ctl::NAME_RULE)),
+            "{name}"
+        );
+        let wait = described(&argument("get_operation", "wait"));
+        assert!(
+            wait.contains(&format!("up to {}.", MAX_WAIT.as_secs())),
+            "{wait}"
+        );
+        let code = described(&argument("run_code", "code"));
+        assert!(
+            code.contains(&format!("at most {MAX_CODE_BYTES} bytes")),
+            "{code}"
+        );
+        assert!(
+            !code.contains("Left out"),
+            "a required argument is never left out"
+        );
+        let language = argument("run_code", "language");
+        assert_eq!(language["enum"], json!(["python", "bash"]));
+        assert_eq!(language["default"], "python");
+        assert_eq!(
+            described(&language),
+            "What the code is written in: python or bash. Left out: python."
+        );
+        let yes = described(&argument("stop_runtime", "yes"));
+        assert!(yes.ends_with("Left out: false."), "{yes}");
+
+        for tool in &TOOLS {
+            for param in tool.params.iter().filter(|param| !param.required) {
+                let text = param.description();
+                assert!(
+                    text.contains(" Left out: "),
+                    "{}.{}: {text}",
+                    tool.name,
+                    param.name
+                );
+            }
+        }
     }
 
     #[test]

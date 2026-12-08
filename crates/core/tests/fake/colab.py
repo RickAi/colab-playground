@@ -41,7 +41,8 @@ def err(line=""):
 
 def log_call(argv):
     with open(os.path.join(fc.STATE, "calls.jsonl"), "a") as fh:
-        fh.write(json.dumps({"argv": argv, "account": fc.slot_account()}) + "\n")
+        fh.write(json.dumps({"argv": argv, "account": fc.slot_account(),
+                             "assign_retries": os.environ.get("COLAB_CLI_ASSIGN_RETRIES")}) + "\n")
 
 
 def auth_prompt_and_read():
@@ -157,10 +158,20 @@ def cmd_new(state_path, args):
             assign(name, session, acc, "--high-mem" in args)
             time.sleep(600)
             return 1
-        # How 0.8.0 (Typer with rich) ends once its retries of the request ran out
+        # How 0.8.0 (Typer with rich) ends a request Colab never answered
         # (the traceback box above these lines is left out).
         err("ReadTimeout: HTTPSConnectionPool(host='colab.research.google.com', port=443): ")
         err("Read timed out. (read timeout=120)")
+        return 1
+    left = s["knobs"]["unavailable"].get(acc, 0)
+    if left:
+        s["knobs"]["unavailable"][acc] = left - 1
+        fc.save_server(s)
+        # How 0.8.0 ends a request Colab answered with HTTP 503: the exception line wraps
+        # inside the URL (the traceback box above these lines is left out).
+        err("ColabRequestError: Failed to issue request POST ")
+        err("https://colab.research.google.com/tun/m/assign?nbh=0d1f6a2c_51b7_4c02_9e3a_7f5e2b")
+        err("41c9d0........&variant=GPU&accelerator=%s: Service Unavailable" % acc)
         return 1
     ep = assign(name, session, acc, "--high-mem" in args)
     records = load_state(state_path)

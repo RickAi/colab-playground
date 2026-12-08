@@ -39,6 +39,7 @@ DEFAULT_KNOBS = {
     "deny": [],                     # accelerators that get HTTP 400
     "no_answer": [],                # accelerators whose `new` never gets an answer
     "no_answer_hangs": False,       # ...and waits on (else: exits with the read timeout)
+    "unavailable": {},              # accelerator -> requests still answered "no free machine" (HTTP 503)
     "a100_sequence": [40960, 81920],  # VRAM of successive A100 allocations
     "login_name": "bob",            # account minted by a successful login
     "good_code": "good-code",       # the only accepted authorisation code
@@ -99,8 +100,11 @@ def knob(name):
 def helper_op(op, args):
     """Records an account-helper operation in helper_calls.jsonl; one named in the `helper_fails`
     knob then exits at once, before the helper runs."""
+    # Re-sync fake modules so mid-test knob flips (e.g. `cli_api_broken`) take effect in a
+    # persistent helper process too.
+    install_fake_modules()
     with open(os.path.join(STATE, "helper_calls.jsonl"), "a") as fh:
-        fh.write(json.dumps({"op": op, "args": args}) + "\n")
+        fh.write(json.dumps({"op": op, "args": args, "pid": os.getpid()}) + "\n")
     if op in knob("helper_fails"):
         sys.exit(1)
 

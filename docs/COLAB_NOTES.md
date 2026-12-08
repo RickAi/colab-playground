@@ -10,15 +10,43 @@ when changing either.
 
 - A runtime bills for as long as it **exists**, whether or not anything runs on
   it. Closing a tunnel or the app does not stop billing; only stopping the
-  session (or the VM-side watchdog releasing it) does.
+  session (or the VM-side watchdog releasing it, or Colab ending it) does.
+- The rate follows the machine Colab assigns, not only what was asked for: an
+  A100's 40 GB card bills less than its 80 GB card, and the high-RAM shape
+  bills differently from the standard one (reported 2026-12-05). Colab
+  reports only the account's total rate.
+- Colab publishes no rate table and changes rates without notice: the A100
+  and G4 rose sharply around the start of December 2026
+  (github.com/googlecolab/colabtools/issues/6379).
 - Rough timings for a 29 GB model on an A100: allocation ~1 min, download
   ~2 min, load + warm-up ~2 min.
+
+## When Colab ends a runtime
+
+- Colab ends a runtime it sees no use of, with everything on it. The CLI sends
+  no keep-alive: by 2026-09-25 Colab's backend no longer heeded the client's
+  ping (`GET /tun/m/<endpoint>/keep-alive/`); it keeps a runtime alive "based
+  on kernel activities and active connections" (google-colab-cli #144, which
+  removed the ping so that others would not copy it). Before that change, CLI
+  sessions whose ping failed were ended within minutes (google-colab-cli #14).
+- A `colab ssh` connection counts. Asked about a job left under ssh and tmux,
+  a Colab contributor answered that Colab mostly looks for live connections to
+  the VM, and that once the SSH connection closes the VM "will likely be shut
+  down soon after" (google-colab-cli #160, 2026-10-01).
+- How long Colab waits is not published. Its FAQ says runtimes "time out if you
+  are idle" and that the limits are not published; for Pro+ it says idle
+  timeouts "only apply if code execution terminates". Whether a process started
+  outside a cell (`start_new_session=True`) counts as code execution is not
+  known, nor whether activity from inside the VM counts.
 
 ## Hardware
 
 - Colab picks the concrete machine. An **A100 is randomly 40 GB or 80 GB** and
   cannot be requested; `--high-mem` only changes system RAM. Hence the
   provisioning loop: allocate, probe `nvidia-smi`, keep or stop and retry.
+- L4, G4, H100 and the TPUs come in one machine shape. Colab ignores
+  `--high-mem` for L4 and the TPUs, but a G4 or H100 request that has it
+  fails (seen 2026-12-05).
 - `colab new` rejects accelerators the account is not entitled to with
   **HTTP 400** ("Backend rejected accelerator"): retrying cannot help. **HTTP
   412** ("Allocation refused") means too many sessions or a temporary capacity
@@ -26,11 +54,31 @@ when changing either.
 - `colab new` can also get **no answer at all**. Each `POST /assign` waits 120 s
   (google-auth's default read timeout), then the CLI retries 3 times with a
   10/20/40 s backoff, re-checking the assignment by its notebook hash in
-  between. After about 9.5 minutes it exits 1 with a `ReadTimeout` traceback.
+  between. After about 9.5 minutes it exits 1 with a `ReadTimeout` traceback
+  (later releases print `[colab] Allocation request for … timed out.`).
   Seen on 2026-11-18 for an A100 on an account its owner reports has no
   subscription, whose `ccu-info` listed A100 as eligible; an L4 had worked
   30 s earlier. The `COLAB_CLI_ASSIGN_RETRIES`, `COLAB_CLI_RETRY_BACKOFF` and
-  `COLAB_CLI_REQUEST_TIMEOUT` environment variables tune that loop.
+  `COLAB_CLI_REQUEST_TIMEOUT` environment variables tune that loop;
+  `COLAB_CLI_ASSIGN_RETRIES=0` makes `colab new` send its request once.
+- When Colab has **no free machine** with the accelerator, `POST /tun/m/assign`
+  answers **HTTP 503** about 30 s after the request, with Google's generic
+  error page and no `Retry-After`. The CLI asks again in the same loop, says so
+  only in its log, and then exits 1 with a traceback ending in
+  `ColabRequestError: … /tun/m/assign?…: Service Unavailable` (0.8.0, wrapped
+  inside the URL); later releases print `[colab] Backend returned HTTP 503
+  while allocating …` instead (google-colab-cli #308).
+- It is per accelerator and can last. On 2026-11-16 an A100 got a machine on
+  its fourth request, and an L4 six seconds after an A100 had got four 503s;
+  on 2026-12-05 every GPU request of one account from 05:10 to 06:21 got 503
+  (43 for a G4, 7 for an H100, 4 for an A100). No assignment ever turned up
+  after a 503: neither the CLI's re-check by notebook nor a later listing found
+  one. Neither the CLI nor Colab's API exposes a queue, a position or a time.
+  Users report that the web UI waits a few minutes, then offers another
+  accelerator (colabtools #6281, #6299); Colab's VS Code extension moves to
+  another accelerator by itself. An account that has not yet accepted Colab's
+  terms in a browser gets the same 503 for every accelerator
+  (google-colab-cli #308).
 - In 0.8.0 an unknown `--gpu` value is rejected; older releases silently fell
   back to A100. Validate locally either way.
 
@@ -88,6 +136,16 @@ when changing either.
   file holding a placeholder record for that endpoint.
 - `colab stop` of an unknown name prints "not found" on **stdout** and exits
   **0**. Confirm a stop by listing again.
+- `IDLE` and `BUSY` in `colab status` are the CLI's own bookkeeping, not the
+  kernel's state: `exec`, `repl`, `run`, `auth`, `drivemount` and `install`
+  set `running` in the session's record while they run code and clear it
+  afterwards. It is one field that each writes without regard to the others,
+  and a killed one does not clear it, so neither `IDLE` nor `BUSY` says for
+  certain whether one of them runs. No other command sets it and nothing is
+  read from the runtime: a process started detached and a connected
+  `colab ssh` do not show in it, and a `[?]` is not listed at all. Colab does
+  not see it either: it tells nothing about
+  [when Colab ends a runtime](#when-colab-ends-a-runtime).
 - The CLI keeps exactly **one** OAuth token, in the OS keyring
   (`google-colab-cli` / `oauth_token`; SecretService over D-Bus in WSL) and has
   no logout. A missing token makes *any* command start the copy-paste OAuth
@@ -99,6 +157,9 @@ when changing either.
   the keyring slot is empty, which matters while adding an account.
 - Most subcommands run a daily update check; `version`, `help`, `whoami`,
   `url`, `log` and piped `ssh` do not.
+- Every command appends its HTTP requests and answers (status, headers, body,
+  with tokens redacted) to `~/.config/colab-cli/colab.log`. It is the only
+  place that shows the answers a command retried.
 
 ## `colab exec`
 

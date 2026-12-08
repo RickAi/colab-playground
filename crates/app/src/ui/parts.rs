@@ -119,11 +119,12 @@ pub fn step_spinner(id: impl Into<ElementId>) -> AnyElement {
 }
 
 pub fn cancel_work_button(
-    selector: &'static str,
+    selector: impl Into<SharedString>,
     cancelling: bool,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
+    let selector = selector.into();
     let label = tr(
         cx,
         if cancelling {
@@ -133,7 +134,7 @@ pub fn cancel_work_button(
         },
     );
     tagged(
-        selector,
+        selector.to_string(),
         Button::new(selector, label)
             .variant(ButtonVariant::Danger)
             .loading(cancelling)

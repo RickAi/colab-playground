@@ -58,9 +58,9 @@ pub fn render(
     })
 }
 
-/// `metrics::DIALOG_CHROME` counts only a title and an action row, so this must be the whole content of
-/// a dialog without a description. The thumb shows whenever the content runs past the room, not
-/// only on hover: a form that continues below must say so.
+/// `metrics::DIALOG_CHROME` counts only a title and an action row, so this must be the whole
+/// content of a dialog without a description. The thumb shows whenever the content runs past the
+/// room, not only on hover: a form that continues below must say so.
 #[derive(IntoElement)]
 struct Scrolled {
     id: &'static str,

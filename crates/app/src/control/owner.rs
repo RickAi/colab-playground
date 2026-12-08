@@ -485,12 +485,7 @@ pub fn answer(command: Command, state: &Entity<AppState>, cx: &mut App) -> Respo
         return Response::failure(Some(flavor), Code::Quitting, None);
     }
     if command == Command::Activate {
-        for window in cx.windows() {
-            if let Err(error) = window.update(cx, |_, window, _| window.activate_window()) {
-                log::warn!("control: could not bring a window forward: {error}");
-            }
-        }
-        cx.activate(true);
+        crate::app::show_main_window(cx);
         return Response::success(flavor, serde_json::json!({}));
     }
     state.update(cx, |state, cx| state.control_answer(command, cx))

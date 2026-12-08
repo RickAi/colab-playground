@@ -756,6 +756,10 @@ pub fn bundled() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("../../../plugins/llama-cpp/worker.py"),
         ),
         (
+            include_str!("../../../plugins/notebook-job/plugin.toml"),
+            include_bytes!("../../../plugins/notebook-job/worker.py"),
+        ),
+        (
             include_str!("../../../plugins/qwen38-openwebui/plugin.toml"),
             include_bytes!("../../../plugins/qwen38-openwebui/worker.py"),
         ),
@@ -1363,6 +1367,26 @@ script = "main.py"
         assert_eq!(hub.manifest.endpoints[0].id, "webui");
         assert!(!hub.script.is_empty());
         assert_eq!(store.list()[0].manifest.id, "comfyui-workflow-hub");
+    }
+
+    #[test]
+    fn bundled_notebook_job_manifest_is_valid() {
+        let store = PluginStore::load(None, None).unwrap();
+        let p = store.get("notebook-job").expect("bundled plugin");
+        assert_eq!(p.source, PluginSource::Bundled);
+        // The notebook can read whatever the worker gets, so it gets no saved token: only one the
+        // user types for the run.
+        assert!(p.manifest.needs.is_empty());
+        let token = p.manifest.inputs.iter().find(|i| i.id == "hf_token");
+        assert_eq!(token.map(|i| i.kind), Some(InputKind::Secret));
+        // The worker writes the executed notebook there and serves that folder.
+        assert_eq!(p.manifest.keep[0].path, "/content/outputs");
+        for tag in ["zh-CN", "zh-TW", "ja-JP", "ko-KR"] {
+            assert_ne!(p.manifest.name.get(tag), p.manifest.name.get("en"), "{tag}");
+        }
+        let ep = &p.manifest.endpoints[0];
+        assert_eq!(ep.port_input.as_deref(), Some("port"));
+        assert_eq!(ep.health.as_deref(), Some("/health"));
     }
 
     #[test]

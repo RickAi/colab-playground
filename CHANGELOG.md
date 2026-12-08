@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.7.0](https://github.com/scarletkc/colab-playground/compare/v0.6.0...v0.7.0) (2026-12-01)
+
+
+### Added
+
+* add a launcher entry and icon to the Linux download, for the applications menu ([#128](https://github.com/scarletkc/colab-playground/issues/128)) ([d67b757](https://github.com/scarletkc/colab-playground/commit/d67b7573b75049438c4ea6d01bf15a161cb4d344))
+* **app:** follow a deployment again after the app restarts ([#131](https://github.com/scarletkc/colab-playground/issues/131)) ([40cdb81](https://github.com/scarletkc/colab-playground/commit/40cdb81ec8e5d1ed1db68f25ebd3eb55c562191b))
+* **app:** keep running in the tray after the window closes ([#132](https://github.com/scarletkc/colab-playground/issues/132)) ([dcfdf5a](https://github.com/scarletkc/colab-playground/commit/dcfdf5a815c4825b8dc2c72790f4a7f05b6b1730))
+* **app:** link to the community plugin list from the Plugins page ([#137](https://github.com/scarletkc/colab-playground/issues/137)) ([e0bb96e](https://github.com/scarletkc/colab-playground/commit/e0bb96e0c64051213db04f7b7052f1b96630871a))
+* **app:** offer the commands of ctl to agents that speak MCP ([#133](https://github.com/scarletkc/colab-playground/issues/133)) ([4b65088](https://github.com/scarletkc/colab-playground/commit/4b65088ed50ea266926cca36481c33bb4cb95ff3))
+* **app:** refresh, switch accounts and set auto-stops from the command line ([#127](https://github.com/scarletkc/colab-playground/issues/127)) ([9c1f63f](https://github.com/scarletkc/colab-playground/commit/9c1f63fa533a25e2480b0207d96173c8610b1286))
+* **app:** run a notebook from a link as a job, with a bundled plugin ([#130](https://github.com/scarletkc/colab-playground/issues/130)) ([71be2bb](https://github.com/scarletkc/colab-playground/commit/71be2bb8b60981cbeb9850b38cec67cc382ce44c))
+* **app:** run code on a runtime from the command line ([#134](https://github.com/scarletkc/colab-playground/issues/134)) ([f3694d2](https://github.com/scarletkc/colab-playground/commit/f3694d289cf479b8098f6fc68955a043c22ff4ce))
+* **app:** show the program that runs ctl in Settings, with a copy button ([#123](https://github.com/scarletkc/colab-playground/issues/123)) ([9248255](https://github.com/scarletkc/colab-playground/commit/9248255ee3b870cf9988216b8032f38427ffa8f5))
+* connect your Google Drive for plugins that ask for it ([#125](https://github.com/scarletkc/colab-playground/issues/125)) ([9655f12](https://github.com/scarletkc/colab-playground/commit/9655f128158149bf80cf135a5d2a7ef0bbed32b7))
+* show the name and uptime of runtimes started with the Colab CLI ([#136](https://github.com/scarletkc/colab-playground/issues/136)) ([3e31441](https://github.com/scarletkc/colab-playground/commit/3e31441227950c7e87ad3dc712677111aa21d96a))
+
+
+### Fixed
+
+* **app:** keep a click outside a dialog from cancelling an update or other work under way ([#129](https://github.com/scarletkc/colab-playground/issues/129)) ([6b766dc](https://github.com/scarletkc/colab-playground/commit/6b766dcafb2a16263a3cecb2eb9b47846125e6e5)), closes [#67](https://github.com/scarletkc/colab-playground/issues/67)
+* **app:** make the MCP tools describe what ctl checks and does ([#138](https://github.com/scarletkc/colab-playground/issues/138)) ([ce86c04](https://github.com/scarletkc/colab-playground/commit/ce86c04f158f33790f6e11af878d45e7cc51c301))
+
 ## [0.6.0](https://github.com/scarletkc/colab-playground/compare/v0.5.0...v0.6.0) (2026-11-28)
 
 

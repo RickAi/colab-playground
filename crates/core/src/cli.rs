@@ -208,6 +208,20 @@ pub fn find_result(stdout: &str) -> Option<serde_json::Value> {
         .and_then(|j| serde_json::from_str(j.trim()).ok())
 }
 
+pub fn parse_version_output(out: &ScriptOutput) -> Result<String> {
+    if !out.success() {
+        return Err(classify_failure(out));
+    }
+    out.stdout
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("Version:")
+                .map(|v| v.trim().to_owned())
+        })
+        .ok_or_else(|| Error::new(ErrorKind::Parse).detail(tail(&out.stdout, 200)))
+}
+
 pub fn classify_failure(out: &ScriptOutput) -> Error {
     let all = format!("{}\n{}", out.stdout, out.stderr);
     let has = |s: &str| all.contains(s);
@@ -250,15 +264,52 @@ pub fn classify_failure(out: &ScriptOutput) -> Error {
 }
 
 /// Whether `colab new` died of the `requests` read timeout: Colab never
-/// answered the assignment request, and the CLI's own retries (each waiting
-/// about two minutes) ran out. The CLI prints uncaught exceptions as a rich
-/// traceback that wraps long lines, so this matches the exception line's
-/// start (`ReadTimeout: …`, or `requests.exceptions.ReadTimeout: …` in a plain
-/// traceback), never the message after it.
+/// answered the assignment request within about two minutes. google-colab-cli
+/// 0.8.0 prints uncaught exceptions as a rich traceback that wraps long lines,
+/// so this matches the exception line's start (`ReadTimeout: …`, or
+/// `requests.exceptions.ReadTimeout: …` in a plain traceback), never the
+/// message after it. Later releases print `[colab] Allocation request for …
+/// timed out.` instead.
 fn allocation_read_timed_out(stderr: &str) -> bool {
     stderr.lines().any(|line| {
         let line = line.trim_start();
-        line.starts_with("ReadTimeout:") || line.starts_with("requests.exceptions.ReadTimeout:")
+        line.starts_with("ReadTimeout:")
+            || line.starts_with("requests.exceptions.ReadTimeout:")
+            || (line.starts_with("[colab] Allocation request for") && line.contains("timed out"))
+    })
+}
+
+/// Colab's answer to `colab new` when it has no free machine with the accelerator (HTTP 503,
+/// about 30 s after the request), as one line. google-colab-cli 0.8.0 lets that error escape
+/// as a wrapped traceback whose exception line starts `ColabRequestError:` and ends with the
+/// reason; later releases print `[colab] Backend returned HTTP 503 while allocating …`.
+fn allocation_unavailable(stderr: &str) -> Option<String> {
+    if let Some(line) = stderr
+        .lines()
+        .find(|line| line.contains("Backend returned HTTP 503 while allocating"))
+    {
+        return Some(line.trim().to_owned());
+    }
+    // The frames above it quote the code that raises the error, so only a line that starts
+    // with the error's name counts. Its wrap may fall inside the URL or between the reason's
+    // words, so whitespace is dropped before matching.
+    let at = stderr
+        .match_indices("ColabRequestError:")
+        .map(|(at, _)| at)
+        .filter(|&at| at == 0 || stderr[..at].ends_with('\n'))
+        .last()?;
+    let text = &stderr[at..];
+    let compact: String = text.split_whitespace().collect();
+    let unavailable = (compact.contains("/tun/m/assign?") || compact.contains("/tun/m/assign:"))
+        && compact.contains(":ServiceUnavailable");
+    // The frames tell a reader nothing; the wrap ends each line where it splits the text, so
+    // joining the lines undoes it.
+    unavailable.then(|| {
+        text.lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .collect::<String>()
+            .trim()
+            .to_owned()
     })
 }
 
@@ -290,6 +341,10 @@ pub struct Cli {
 
 const RUN_COLAB: &str = r#"exec "$CPG_COLAB" "$@""#;
 
+/// How many more times `colab new` sends a request Colab answered with HTTP 502, 503 or 504,
+/// or never answered (google-colab-cli's `Client.assign`).
+const ASSIGN_RETRIES_ENV: &str = "COLAB_CLI_ASSIGN_RETRIES";
+
 impl Cli {
     pub fn new(host: Host, colab: impl Into<String>, base_env: Vec<(String, String)>) -> Self {
         Cli {
@@ -303,20 +358,11 @@ impl Cli {
         let mut req = ScriptRequest::new(RUN_COLAB).args(build_argv(state, cmd)?);
         req.env = self.base_env.clone();
         req.env.push(("CPG_COLAB".into(), self.colab.clone()));
-        // Bound google-colab-cli's internal HTTP timeouts and disable its hidden
-        // assign retry loop so colab-playground's own retry loop + UI progress
-        // stay responsive instead of hanging silently for 10-15 minutes.
-        match cmd {
-            CliCommand::New { .. } => {
-                req.env.push(("COLAB_CLI_ASSIGN_RETRIES".into(), "0".into()));
-                req.env
-                    .push(("COLAB_CLI_REQUEST_TIMEOUT".into(), "55".into()));
-            }
-            CliCommand::Sessions | CliCommand::Usage | CliCommand::Stop { .. } => {
-                req.env
-                    .push(("COLAB_CLI_REQUEST_TIMEOUT".into(), "20".into()));
-            }
-            _ => {}
+        if matches!(cmd, CliCommand::New { .. }) {
+            // Left to itself the CLI asks three more times over about three minutes and
+            // says nothing until it gives up, so provisioning could not tell "no free
+            // machine" from "no answer" while it waits. Provisioning asks again itself.
+            req.env.push((ASSIGN_RETRIES_ENV.into(), "0".into()));
         }
         Ok(req)
     }
@@ -376,7 +422,7 @@ impl Cli {
     }
 
     pub fn sessions(&self, state: &HostPath, cancel: &CancelToken) -> Result<Vec<ServerSession>> {
-        let out = self.run_simple(Some(state), &CliCommand::Sessions, 35, cancel)?;
+        let out = self.run_simple(Some(state), &CliCommand::Sessions, 120, cancel)?;
         if !out.success() {
             return Err(classify_failure(&out));
         }
@@ -384,7 +430,7 @@ impl Cli {
     }
 
     pub fn usage(&self, state: &HostPath, cancel: &CancelToken) -> Result<Usage> {
-        let out = self.run_simple(Some(state), &CliCommand::Usage, 35, cancel)?;
+        let out = self.run_simple(Some(state), &CliCommand::Usage, 120, cancel)?;
         if !out.success() {
             return Err(classify_failure(&out));
         }
@@ -406,7 +452,7 @@ impl Cli {
             accelerator,
             high_mem,
         };
-        let out = self.run_simple(Some(state), &cmd, 90, cancel)?;
+        let out = self.run_simple(Some(state), &cmd, 900, cancel)?;
         if out.success() && out.stdout.contains("Session READY") {
             Ok(())
         } else {
@@ -418,6 +464,13 @@ impl Cli {
                 ));
             } else if e.kind == ErrorKind::Other && allocation_read_timed_out(&out.stderr) {
                 e = e.with_kind(ErrorKind::AllocationTimeout);
+            } else if e.kind == ErrorKind::Other
+                && let Some(answer) = allocation_unavailable(&out.stderr)
+            {
+                e = e
+                    .with_kind(ErrorKind::AcceleratorUnavailable)
+                    .with("accelerator", accelerator.as_str())
+                    .detail(answer);
             }
             Err(e)
         }
@@ -443,10 +496,7 @@ impl Cli {
             timeout_secs,
         };
         let stdin = StdinMode::Bytes(format!("{EXEC_PREAMBLE}{code}").into_bytes());
-        // Bound the outer wall-clock tightly so a hung jupyter_kernel_client WebSocket
-        // (which can ignore `--timeout` when connecting to a `starting` kernel) is
-        // force-killed promptly instead of stalling for 10 minutes.
-        let overall = Duration::from_secs(u64::from(timeout_secs.max(15)) + 25);
+        let overall = Duration::from_secs(u64::from(timeout_secs.max(30)) * 4 + 120);
         let out = self.run(Some(state), &cmd, stdin, Some(overall), cancel, &mut |_| {})?;
         // CLI-level failures (lost session, dropped connection, idle timeout)
         // exit non-zero; exceptions raised by `code` itself exit 0, so their
@@ -498,17 +548,7 @@ impl Cli {
 
     pub fn version(&self, cancel: &CancelToken) -> Result<String> {
         let out = self.run_simple(None, &CliCommand::Version, 60, cancel)?;
-        if !out.success() {
-            return Err(classify_failure(&out));
-        }
-        out.stdout
-            .lines()
-            .find_map(|l| {
-                l.trim()
-                    .strip_prefix("Version:")
-                    .map(|v| v.trim().to_owned())
-            })
-            .ok_or_else(|| Error::new(ErrorKind::Parse).detail(tail(&out.stdout, 200)))
+        parse_version_output(&out)
     }
 
     /// Releases an assignment that has no local record, by endpoint.
@@ -769,6 +809,10 @@ Read timed out. (read timeout=120)";
         assert!(allocation_read_timed_out(
             "Traceback (most recent call last):\n  File \"client.py\", line 303, in assign\n    raise\nrequests.exceptions.ReadTimeout: HTTPSConnectionPool(host='colab.research.google.com', port=443): Read timed out. (read timeout=120)"
         ));
+        // Releases after 0.8.0 print a message instead of the traceback.
+        assert!(allocation_read_timed_out(
+            "[colab] Allocation request for G4 timed out. Run `colab sessions` to check if an assignment succeeded on the server, or set COLAB_CLI_REQUEST_TIMEOUT to allow a longer wait."
+        ));
         // Source lines shown in a traceback name the exception without being it.
         assert!(!allocation_read_timed_out(
             "│   296 │   │   except (ColabRequestError, requests.exceptions.ReadTimeout) as e: │\nColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Bad Gateway"
@@ -786,5 +830,71 @@ Read timed out. (read timeout=120)";
             ErrorKind::Other,
             "only `colab new` turns it into AllocationTimeout"
         );
+    }
+
+    /// How google-colab-cli 0.8.0 ended a `colab new --gpu G4` with one request
+    /// (`COLAB_CLI_ASSIGN_RETRIES=0`) on 2026-12-05: Colab's HTTP 503 escapes as a traceback,
+    /// and the exception line wraps at 80 columns, after a space and inside the URL.
+    const RICH_UNAVAILABLE: &str = concat!(
+        "│ ❱ 238 │   │   │   raise ColabRequestError(                                   │\n",
+        "│   239 │   │   │   │   f\"Failed to issue request {method} {endpoint}:         │\n",
+        "│       {response.reason}\",                                                    │\n",
+        "╰──────────────────────────────────────────────────────────────────────────────╯\n",
+        "ColabRequestError: Failed to issue request POST \n",
+        "https://colab.research.google.com/tun/m/assign?nbh=0d1f6a2c_51b7_4c02_9e3a_7f5e2b\n",
+        "41c9d0........&variant=GPU&accelerator=G4: Service Unavailable\n",
+    );
+
+    #[test]
+    fn colab_saying_no_machine_is_free_is_told_apart() {
+        assert_eq!(
+            allocation_unavailable(RICH_UNAVAILABLE).as_deref(),
+            Some(
+                "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign?nbh=0d1f6a2c_51b7_4c02_9e3a_7f5e2b41c9d0........&variant=GPU&accelerator=G4: Service Unavailable"
+            ),
+            "the traceback's frames are left out and the wrap undone"
+        );
+        let later = "[colab] Backend returned HTTP 503 while allocating G4. If this is a newly \
+                     entitled or first-time Colab account, open https://colab.research.google.com/ once";
+        assert_eq!(allocation_unavailable(later).as_deref(), Some(later));
+        // Other failures of the same request say nothing about free machines.
+        assert_eq!(
+            allocation_unavailable(
+                "│   296 │   │   except (ColabRequestError, requests.exceptions.ReadTimeout) as e: │\nColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Bad Gateway"
+            ),
+            None
+        );
+        assert_eq!(allocation_unavailable(RICH_READ_TIMEOUT), None);
+        assert_eq!(
+            allocation_unavailable(
+                "ColabRequestError: Failed to issue request GET https://colab.research.google.com/tun/m/assignments: Service Unavailable"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_failure(&out(1, "", RICH_UNAVAILABLE)).kind,
+            ErrorKind::Other,
+            "only `colab new` turns it into AcceleratorUnavailable"
+        );
+    }
+
+    #[test]
+    fn colab_new_sends_one_request() {
+        let cli = Cli::new(Host::Local, "/x/colab", vec![]);
+        let new = CliCommand::New {
+            name: "g4".into(),
+            accelerator: Accelerator::G4,
+            high_mem: false,
+        };
+        let retries = |cmd: &CliCommand| {
+            cli.request(None, cmd)
+                .unwrap()
+                .env
+                .into_iter()
+                .find(|(k, _)| k == ASSIGN_RETRIES_ENV)
+                .map(|(_, v)| v)
+        };
+        assert_eq!(retries(&new).as_deref(), Some("0"));
+        assert_eq!(retries(&CliCommand::Sessions), None);
     }
 }

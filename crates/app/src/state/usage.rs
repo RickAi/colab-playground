@@ -14,7 +14,7 @@ use colab_playground_core::{
     guard::USAGE_STALE_AFTER,
     provision::ProvisionSpec,
     sessions::HardwareRate,
-    usage::{RateReading, UsageSnapshot},
+    usage::{ExpectedRate, UsageSnapshot, expected_rates},
 };
 use gpui::{Context, Task};
 
@@ -202,15 +202,11 @@ impl AppState {
         self.fetch_usage(true, true, Some(operation), cx);
     }
 
-    /// What a runtime with `spec`'s hardware burned when it was last measured, and the
-    /// backend's clock to tell how long ago that was.
-    pub fn measured_rate(&self, spec: &ProvisionSpec) -> Option<(RateReading, SystemTime)> {
-        let rate = self
-            .usage
-            .rates
-            .iter()
-            .find(|rate| rate.matches(spec.accelerator, spec.high_mem))?;
-        Some((rate.reading, self.usage.now?))
+    /// What a runtime started with `spec` is expected to burn on each card it can get, and the
+    /// backend's clock to tell how long ago a measurement was. The clock comes with the
+    /// measurements, so it is there whenever one is.
+    pub fn expected_rates(&self, spec: &ProvisionSpec) -> (Vec<ExpectedRate>, Option<SystemTime>) {
+        (expected_rates(spec, &self.usage.rates), self.usage.now)
     }
 
     fn fetch_usage(

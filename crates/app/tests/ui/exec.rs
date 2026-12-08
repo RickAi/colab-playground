@@ -6,25 +6,24 @@
 //! settling.
 
 use colab_playground::{
-    control::{
-        self, CancelArgs, Code, Command, ExecArgs, MAX_CODE_BYTES, OperationArgs, Response,
-        StopArgs,
-    },
-    i18n::{self, keys},
+    control::{Code, Command, ExecArgs, MAX_CODE_BYTES, StopArgs},
+    i18n::keys,
     state::{CODE_POLL, RUNNING_CODE_LIMIT},
 };
 use colab_playground_core::{
-    backend::{BackendKind as Flavor, CodeLanguage},
+    backend::CodeLanguage,
     mock::{MOCK_CODE_RUN, MockFailures, MockRuntime, MockScenario},
     sessions::Accelerator,
 };
 use gpui::TestAppContext;
 use serde_json::Value;
 
-use crate::support::{ConfigDir, Options, TestApp};
-
-const ALLOWED: &str = r#"{ "allow_cli_control": true }"#;
-const CHANGES_ALLOWED: &str = r#"{ "allow_cli_control": true, "allow_cli_changes": true }"#;
+use crate::{
+    control::{
+        ALLOWED, CHANGES_ALLOWED, ask, cancel, data, followed, operation, refusal, toast_text,
+    },
+    support::{ConfigDir, Options, TestApp},
+};
 
 /// The demo: its active account has the named runtimes `a100-7f3a` and `t4-91c2`.
 fn demo(settings: &str, failures: MockFailures) -> Options {
@@ -33,35 +32,6 @@ fn demo(settings: &str, failures: MockFailures) -> Options {
         failures,
         ..Options::scenario(MockScenario::demo())
     }
-}
-
-fn ask(app: &mut TestApp<'_>, command: Command) -> Response {
-    let state = app.state.clone();
-    app.cx.update(|_, cx| control::answer(command, &state, cx))
-}
-
-fn data(response: Response) -> Value {
-    assert!(response.ok, "{response:?}");
-    assert_eq!(response.backend, Some(Flavor::Mock));
-    response.data.expect("data")
-}
-
-fn refusal(response: Response) -> Code {
-    assert!(!response.ok, "{response:?}");
-    assert!(
-        response.data.is_none(),
-        "nothing is done or told: {response:?}"
-    );
-    let failure = response.error.expect("why");
-    assert!(
-        failure
-            .message
-            .as_deref()
-            .is_some_and(|text| !text.is_empty()),
-        "{:?} says why",
-        failure.code
-    );
-    failure.code
 }
 
 fn exec(runtime: &str, language: CodeLanguage, code: &str, yes: bool) -> Command {
@@ -78,32 +48,12 @@ fn python(runtime: &str, code: &str, yes: bool) -> Command {
     exec(runtime, CodeLanguage::Python, code, yes)
 }
 
-fn operation(id: &str) -> Command {
-    Command::Operation(OperationArgs { id: id.into() })
-}
-
-fn cancel(id: &str, yes: bool) -> Command {
-    Command::Cancel(CancelArgs { id: id.into(), yes })
-}
-
-/// The operation in an answer, and its id.
-fn followed(response: Response) -> (Value, String) {
-    let operation = data(response)["operation"].clone();
-    let id = operation["id"].as_str().expect("an id").to_owned();
-    (operation, id)
-}
-
 fn now(app: &mut TestApp<'_>, id: &str) -> Value {
     followed(ask(app, operation(id))).0
 }
 
 fn activity(app: &mut TestApp<'_>) -> Value {
     data(ask(app, Command::Status))["activity"].clone()
-}
-
-fn toast_text(app: &mut TestApp<'_>, key: &str, name: &str) -> gpui::SharedString {
-    app.cx
-        .update(|_, cx| i18n::tr_args(cx, key, &[("name", name)]))
 }
 
 /// Moves time on, one wait between asks at a time, until operation `id` has ended.

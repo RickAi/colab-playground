@@ -18,7 +18,7 @@ use gpui::{
 use crate::{
     i18n::keys,
     platform::{self, Chrome},
-    state::AppState,
+    state::{AppState, WindowPlace},
     ui::{Inputs, dialogs, overlays, pages, sidebar, tagged, titlebar},
 };
 
@@ -136,12 +136,31 @@ impl RootView {
             ),
             fields: Default::default(),
         };
-        // Closing (system and drawn close alike) quits, asking first while runtimes still
-        // bill. The close itself never removes the window: quitting does. Ely keeps the check
-        // in a global, so it holds the state weakly.
+        // Closing (system and drawn close alike) closes the window into the tray while its
+        // icon shows. Otherwise it quits, asking first while runtimes still bill, and the close
+        // itself never removes the window: quitting does. Ely keeps the check in a global, so
+        // it holds the state and this view weakly.
         let guard = state.downgrade();
-        ely_gpui_component::shell::guard_close(window, cx, move |_, cx| {
-            guard.update(cx, |state, cx| state.request_quit(cx)).ok();
+        let root = cx.weak_entity();
+        ely_gpui_component::shell::guard_close(window, cx, move |window, cx| {
+            let Some(state) = guard.upgrade() else {
+                return false;
+            };
+            if state.read(cx).closes_to_tray() {
+                let place = WindowPlace {
+                    bounds: window.window_bounds(),
+                    display: window.display(cx).map(|display| display.id()),
+                };
+                let texts = root
+                    .upgrade()
+                    .map(|root| root.read(cx).inputs.texts(cx))
+                    .unwrap_or_default();
+                state.update(cx, |state, cx| {
+                    state.window_closed_to_tray(place, texts, cx)
+                });
+                return true;
+            }
+            state.update(cx, |state, cx| state.request_quit(cx));
             false
         });
         let subscriptions = vec![
@@ -181,43 +200,51 @@ impl RootView {
     /// Makes the open run form's text, secret and model fields, then applies the text
     /// state asked for (`AppState::set_input`).
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (plugin, wanted) = {
+        let (plugin_changed, updates, has_pending) = {
             let state = self.state.read(cx);
-            let tag = state.language().tag();
+            // A window that closed into the tray can still draw before it is gone (tests draw it
+            // at once): the texts wait for the next window.
+            let has_pending = !state.window_hidden() && state.has_pending_inputs();
             let info = state.run_form().and_then(|form| state.plugin(&form.plugin));
-            let wanted: Vec<(String, String, InputKind)> = info
-                .map(|info| {
-                    info.manifest
-                        .inputs
-                        .iter()
-                        .filter(|input| {
-                            matches!(
-                                input.kind,
-                                InputKind::Text
-                                    | InputKind::Secret
-                                    | InputKind::HfModel
-                                    | InputKind::Number
-                            )
-                        })
-                        .map(|input| {
-                            let label = input.label.get(tag).unwrap_or(&input.id).to_owned();
-                            (input.id.clone(), label, input.kind)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            (info.map(|info| info.manifest.id.clone()), wanted)
+            if let Some(info) = info {
+                let tag = state.language().tag();
+                let changed = self.fields_plugin.as_deref() != Some(info.manifest.id.as_str());
+                let mut updates = Vec::new();
+                for input in &info.manifest.inputs {
+                    if !matches!(
+                        input.kind,
+                        InputKind::Text
+                            | InputKind::Secret
+                            | InputKind::HfModel
+                            | InputKind::Number
+                    ) {
+                        continue;
+                    }
+                    let label = input.label.get(tag).unwrap_or(&input.id);
+                    if !changed
+                        && self
+                            .field_specs
+                            .get(&input.id)
+                            .is_some_and(|(old_label, old_kind)| {
+                                old_label == label && *old_kind == input.kind
+                            })
+                    {
+                        continue;
+                    }
+                    updates.push((input.id.clone(), label.to_owned(), input.kind));
+                }
+                let plugin_changed = changed.then(|| info.manifest.id.clone());
+                (plugin_changed, updates, has_pending)
+            } else {
+                (None, Vec::new(), has_pending)
+            }
         };
-        if plugin.is_some() && plugin != self.fields_plugin {
+        if let Some(plugin) = plugin_changed {
             self.inputs.fields.clear();
             self.field_specs.clear();
-            self.fields_plugin = plugin;
+            self.fields_plugin = Some(plugin);
         }
-        for (id, label, kind) in wanted {
-            let spec = (label.clone(), kind);
-            if self.field_specs.get(&id) == Some(&spec) {
-                continue;
-            }
+        for (id, label, kind) in updates {
             // New, or made for another label or kind (the language changed, or the plugin was
             // installed again under its id): made again, keeping what was typed into the
             // same kind of field.
@@ -227,7 +254,7 @@ impl RootView {
                 .get(&id)
                 .filter(|_| self.field_specs.get(&id).is_some_and(|old| old.1 == kind))
                 .map(|old| old.read(cx).text().to_owned());
-            self.field_specs.insert(id.clone(), spec);
+            self.field_specs.insert(id.clone(), (label.clone(), kind));
             let field = cx.new(|cx| {
                 let input = TextInput::new(window, cx).label(label);
                 let mut input = match kind {
@@ -246,20 +273,22 @@ impl RootView {
             });
             self.inputs.fields.insert(id, field);
         }
-        let pending = self
-            .state
-            .update(cx, |state, _| state.take_pending_inputs());
-        for pending in pending {
-            if let Some(input) = self.inputs.slot(&pending.slot) {
-                input.update(cx, |input, cx| {
-                    let shown = input.text().trim();
-                    let typed = pending
-                        .replaces
-                        .is_some_and(|replaces| !shown.is_empty() && shown != replaces);
-                    if !typed {
-                        input.set_text(pending.text, cx);
-                    }
-                });
+        if has_pending {
+            let pending = self
+                .state
+                .update(cx, |state, _| state.take_pending_inputs());
+            for pending in pending {
+                if let Some(input) = self.inputs.slot(&pending.slot) {
+                    input.update(cx, |input, cx| {
+                        let shown = input.text().trim();
+                        let typed = pending
+                            .replaces
+                            .is_some_and(|replaces| !shown.is_empty() && shown != replaces);
+                        if !typed {
+                            input.set_text(pending.text, cx);
+                        }
+                    });
+                }
             }
         }
     }

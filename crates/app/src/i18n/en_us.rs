@@ -22,12 +22,12 @@ pub(super) const MESSAGES: Messages = &[
     ),
     (
         SESSIONS_SUBTITLE,
-        "GPU and TPU runtimes on Colab, with cost guards.",
+        "CPU, GPU and TPU runtimes on Colab, with cost guards.",
     ),
     (SESSIONS_EMPTY_TITLE, "Nothing is running"),
     (
         SESSIONS_EMPTY_BODY,
-        "Start a session to get a GPU or TPU runtime. Runtimes on all your saved accounts show up here, including ones opened in the browser.",
+        "Start a session to get a CPU, GPU or TPU runtime. Runtimes on all your saved accounts show up here, including ones opened in the browser.",
     ),
     (
         PLUGINS_SUBTITLE,
@@ -46,7 +46,7 @@ pub(super) const MESSAGES: Messages = &[
     (SETTINGS_GENERAL_TITLE, "General"),
     (
         SETTINGS_GENERAL_DESCRIPTION,
-        "How Colab Playground looks and reads.",
+        "How Colab Playground looks and reads, and what closing its window does.",
     ),
     (SETTINGS_LANGUAGE_TITLE, "Language"),
     (
@@ -64,6 +64,29 @@ pub(super) const MESSAGES: Messages = &[
         SETTINGS_APPEARANCE_DESCRIPTION,
         "System follows your operating system's light or dark mode, even when it changes.",
     ),
+    (SETTINGS_TRAY_TITLE, "Keep running in the tray"),
+    (
+        SETTINGS_TRAY_DESCRIPTION,
+        "Closing the window leaves Colab Playground running, with its icon in the system tray. Port forwards stay open and runtimes keep billing. Quit from the icon's menu.",
+    ),
+    (
+        SETTINGS_TRAY_UNAVAILABLE,
+        "Your desktop shows no tray icons, so closing the window quits. Once it has a tray (on GNOME, the AppIndicator extension), turn this off and on again.",
+    ),
+    (
+        SETTINGS_TRAY_FAILED,
+        "The icon could not be added to the system tray, so closing the window quits. Turn this off and on to try again.",
+    ),
+    (SETTINGS_MENU_BAR_TITLE, "Keep running in the menu bar"),
+    (
+        SETTINGS_MENU_BAR_DESCRIPTION,
+        "Closing the window leaves Colab Playground running, with its icon in the menu bar. Port forwards stay open and runtimes keep billing. Quit from the icon's menu.",
+    ),
+    (
+        SETTINGS_MENU_BAR_FAILED,
+        "The icon could not be added to the menu bar, so closing the window quits. Turn this off and on to try again.",
+    ),
+    (TRAY_OPEN, "Open Colab Playground"),
     (SETTINGS_ABOUT_TITLE, "About"),
     (
         SETTINGS_ABOUT_DESCRIPTION,
@@ -609,7 +632,6 @@ pub(super) const MESSAGES: Messages = &[
         ERR_CODE_FAILED,
         "The code failed: it exited with a code other than 0, or something on the runtime ended it.",
     ),
-    (ERR_HEALTH_CHECK_FAILED, "The service didn't answer."),
     (ERR_GIT_FAILED, "The Git repository couldn't be downloaded."),
     (ERR_INSTALL_FAILED, "Installing the Colab CLI failed."),
     (ERR_HTTP, "A network request failed."),
@@ -684,6 +706,7 @@ pub(super) const MESSAGES: Messages = &[
     (SESSIONS_COUNT_ONE, "1 runtime"),
     (SESSIONS_COUNT_MANY, "{count} runtimes"),
     (SESSIONS_STARTING, "Starting {name}"),
+    (SESSIONS_START_FAILED, "Couldn't start {name}"),
     (RUNTIME_HARDWARE, "Hardware"),
     (RUNTIME_UPTIME, "Running for"),
     (RUNTIME_RATE, "Burn rate"),
@@ -808,7 +831,6 @@ pub(super) const MESSAGES: Messages = &[
         "Cancel stops any runtime this created, so nothing is left billing.",
     ),
     (NEW_READY, "{name} is ready."),
-    (NEW_FAILED, "Couldn't start a runtime"),
     (NEW_CANCELLED, "Cancelled. Nothing is left running."),
     (NEW_CHANGE, "Change options"),
     (NEW_SHOW_SESSIONS, "Show in Sessions"),
@@ -916,7 +938,7 @@ pub(super) const MESSAGES: Messages = &[
     ),
     (
         QUIT_LEAVE_EXPLAINED,
-        "If you leave them running, they keep using compute units after the app closes. A runtime with auto-stop is stopped by its watchdog on the runtime itself, without the app.",
+        "If you leave them running, they keep using compute units after the app closes. A runtime with auto-stop is stopped by its watchdog on the runtime itself, without the app. Colab may also end a runtime that nothing is connected to, and whatever runs there ends with it.",
     ),
     (QUIT_STOPPING, "Stopping every runtime…"),
     (QUIT_STOP_FAILED, "Couldn't stop {name}: {why}"),
@@ -1448,5 +1470,44 @@ pub(super) const MESSAGES: Messages = &[
     (
         ERR_DRIVE_NOT_CONNECTED,
         "Google Drive couldn't be connected.",
+    ),
+    (
+        ERR_ACCELERATOR_UNAVAILABLE,
+        "Colab has none of this hardware free right now.",
+    ),
+    (
+        PROV_WAITING,
+        "Colab has no free {accelerator}; waiting for one ({waited} so far, up to {max}; requests: {count})…",
+    ),
+    (
+        PROV_WAITED,
+        "Colab had no free {accelerator}; waited {waited} (requests: {count})",
+    ),
+    (PROV_WAITING_HEADLINE, "Waiting for a free {accelerator}"),
+    (DEF_MAX_WAIT, "Wait for free hardware"),
+    (
+        DEF_MAX_WAIT_HINT,
+        "When Colab has none of the chosen hardware free, ask again after each \"Wait between attempts\", for up to this long. Waiting costs nothing; 0 means don't wait.",
+    ),
+    (
+        PROV_MAX_WAIT_HINT,
+        "Waiting costs nothing; 0 means don't wait.",
+    ),
+    (PROV_RATE_CARD, "{card}: {rate}"),
+    (PROV_RATE_UNKNOWN, "not known yet"),
+    (PROV_RATE_CARD_MEASURED, "{card}: measured {age}."),
+    (
+        PROV_RATE_CARD_PUBLISHED,
+        "{card}: a figure other users published.",
+    ),
+    (PROV_RATE_CARD_UNKNOWN, "{card}: no published figure."),
+    (
+        PROV_RATE_UNTIL_MEASURED,
+        "The app shows its own measurement once it has one.",
+    ),
+    (FMT_SENTENCES, "{first} {second}"),
+    (
+        SWITCH_COLAB_MAY_END,
+        "Colab may end any of them that nothing is connected to, and whatever runs there ends with it.",
     ),
 ];

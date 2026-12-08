@@ -320,8 +320,6 @@ pub enum Code {
     NoActiveAccount,
     /// An account is being added, switched or removed.
     AccountChanging,
-    /// A runtime is being started already.
-    AlreadyStarting,
     /// The New session dialog is open in the window with what someone entered there.
     FormOpen,
     /// The active account has as many runtimes as this app starts per account.

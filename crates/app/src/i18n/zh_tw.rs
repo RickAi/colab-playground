@@ -21,12 +21,12 @@ pub(super) const MESSAGES: Messages = &[
     (OVERVIEW_SUBTITLE, "執行環境、帳號與執行階段一覽無遺。"),
     (
         SESSIONS_SUBTITLE,
-        "Colab 上的 GPU 與 TPU 執行階段，並有費用防護。",
+        "Colab 上的 CPU、GPU 與 TPU 執行階段，並有費用防護。",
     ),
     (SESSIONS_EMPTY_TITLE, "目前沒有執行階段"),
     (
         SESSIONS_EMPTY_BODY,
-        "新增工作階段即可取得 GPU 或 TPU 執行階段。所有已儲存帳號上的執行階段都會列在這裡，包括在瀏覽器中開啟的。",
+        "新增工作階段即可取得 CPU、GPU 或 TPU 執行階段。所有已儲存帳號上的執行階段都會列在這裡，包括在瀏覽器中開啟的。",
     ),
     (
         PLUGINS_SUBTITLE,
@@ -45,7 +45,7 @@ pub(super) const MESSAGES: Messages = &[
     (SETTINGS_GENERAL_TITLE, "一般"),
     (
         SETTINGS_GENERAL_DESCRIPTION,
-        "Colab Playground 的顯示語言與外觀。",
+        "Colab Playground 的顯示語言與外觀，以及關閉視窗時的行為。",
     ),
     (SETTINGS_LANGUAGE_TITLE, "語言"),
     (
@@ -63,6 +63,29 @@ pub(super) const MESSAGES: Messages = &[
         SETTINGS_APPEARANCE_DESCRIPTION,
         "「跟隨系統」會隨作業系統的淺色或深色模式自動切換。",
     ),
+    (SETTINGS_TRAY_TITLE, "在系統匣中保持執行"),
+    (
+        SETTINGS_TRAY_DESCRIPTION,
+        "關閉視窗後 Colab Playground 仍在執行，圖示留在系統匣。連接埠轉送保持開啟，執行階段持續計費。從圖示的選單結束。",
+    ),
+    (
+        SETTINGS_TRAY_UNAVAILABLE,
+        "你的桌面不顯示系統匣圖示，因此關閉視窗會結束程式。桌面有了系統匣後（GNOME 上需要 AppIndicator 擴充功能），請將此項關閉後再開啟。",
+    ),
+    (
+        SETTINGS_TRAY_FAILED,
+        "圖示未能加入系統匣，因此關閉視窗會結束程式。將此項關閉後再開啟即可重試。",
+    ),
+    (SETTINGS_MENU_BAR_TITLE, "在選單列中保持執行"),
+    (
+        SETTINGS_MENU_BAR_DESCRIPTION,
+        "關閉視窗後 Colab Playground 仍在執行，圖示留在選單列。連接埠轉送保持開啟，執行階段持續計費。從圖示的選單結束。",
+    ),
+    (
+        SETTINGS_MENU_BAR_FAILED,
+        "圖示未能加入選單列，因此關閉視窗會結束程式。將此項關閉後再開啟即可重試。",
+    ),
+    (TRAY_OPEN, "開啟 Colab Playground"),
     (SETTINGS_ABOUT_TITLE, "關於"),
     (
         SETTINGS_ABOUT_DESCRIPTION,
@@ -506,7 +529,6 @@ pub(super) const MESSAGES: Messages = &[
         ERR_CODE_FAILED,
         "程式碼執行失敗：結束代碼不是 0，或被執行階段上的其他程式結束。",
     ),
-    (ERR_HEALTH_CHECK_FAILED, "服務沒有回應。"),
     (ERR_GIT_FAILED, "無法下載 Git 存放庫。"),
     (ERR_INSTALL_FAILED, "安裝 Colab CLI 失敗。"),
     (ERR_HTTP, "網路要求失敗。"),
@@ -569,6 +591,7 @@ pub(super) const MESSAGES: Messages = &[
     (SESSIONS_COUNT_ONE, "1 個執行階段"),
     (SESSIONS_COUNT_MANY, "{count} 個執行階段"),
     (SESSIONS_STARTING, "正在啟動 {name}"),
+    (SESSIONS_START_FAILED, "無法啟動 {name}"),
     (RUNTIME_HARDWARE, "硬體"),
     (RUNTIME_UPTIME, "已執行"),
     (RUNTIME_RATE, "消耗速度"),
@@ -681,7 +704,6 @@ pub(super) const MESSAGES: Messages = &[
         "取消會停止這次建立的執行階段，不會留下任何計費。",
     ),
     (NEW_READY, "{name} 已就緒。"),
-    (NEW_FAILED, "無法啟動執行階段"),
     (NEW_CANCELLED, "已取消，沒有留下任何執行階段。"),
     (NEW_CHANGE, "修改選項"),
     (NEW_SHOW_SESSIONS, "在工作階段中檢視"),
@@ -777,7 +799,7 @@ pub(super) const MESSAGES: Messages = &[
     ),
     (
         QUIT_LEAVE_EXPLAINED,
-        "如果保留它們，應用程式關閉後仍會繼續消耗運算單元。設定了自動停止的執行階段會由其上的監控程式停止，不需要本應用程式。",
+        "如果保留它們，應用程式關閉後仍會繼續消耗運算單元。設定了自動停止的執行階段會由其上的監控程式停止，不需要本應用程式。沒有任何連線的執行階段也可能被 Colab 回收，上面執行的內容會隨之結束。",
     ),
     (QUIT_STOPPING, "正在停止所有執行階段…"),
     (QUIT_STOP_FAILED, "無法停止 {name}：{why}"),
@@ -1250,4 +1272,34 @@ pub(super) const MESSAGES: Messages = &[
         "你的 Google 雲端硬碟已連接到這個執行階段，直到它停止。它上面的任何程式碼都能讀取、修改和刪除你雲端硬碟中的所有內容。",
     ),
     (ERR_DRIVE_NOT_CONNECTED, "無法連接 Google 雲端硬碟。"),
+    (
+        ERR_ACCELERATOR_UNAVAILABLE,
+        "Colab 現在沒有空閒的這種硬體。",
+    ),
+    (
+        PROV_WAITING,
+        "Colab 沒有空閒的 {accelerator}，正在等待：已等 {waited}（最多 {max}），已申請 {count} 次…",
+    ),
+    (
+        PROV_WAITED,
+        "Colab 沒有空閒的 {accelerator}，等了 {waited}，申請了 {count} 次",
+    ),
+    (PROV_WAITING_HEADLINE, "正在等待空閒的 {accelerator}"),
+    (DEF_MAX_WAIT, "等待空閒硬體的最長時間"),
+    (
+        DEF_MAX_WAIT_HINT,
+        "Colab 沒有空閒的所選硬體時，隔一個「兩次嘗試之間的等待時間」再申請，最多等這麼久。等待不計費；設為 0 則不等。",
+    ),
+    (PROV_MAX_WAIT_HINT, "等待不計費；設為 0 則不等。"),
+    (PROV_RATE_CARD, "{card}：{rate}"),
+    (PROV_RATE_UNKNOWN, "尚無數值"),
+    (PROV_RATE_CARD_MEASURED, "{card}：{age}測得。"),
+    (PROV_RATE_CARD_PUBLISHED, "{card}：其他使用者公布的數值。"),
+    (PROV_RATE_CARD_UNKNOWN, "{card}：沒有公布的數值。"),
+    (PROV_RATE_UNTIL_MEASURED, "本應用程式測得後會改用測得值。"),
+    (FMT_SENTENCES, "{first}{second}"),
+    (
+        SWITCH_COLAB_MAY_END,
+        "其中沒有任何連線的執行階段可能會被 Colab 回收，上面執行的內容會隨之結束。",
+    ),
 ];

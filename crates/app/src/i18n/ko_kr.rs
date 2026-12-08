@@ -19,12 +19,12 @@ pub(super) const MESSAGES: Messages = &[
     (OVERVIEW_SUBTITLE, "환경, 계정, 런타임을 한눈에 확인합니다."),
     (
         SESSIONS_SUBTITLE,
-        "Colab의 GPU 및 TPU 런타임(비용 보호 포함).",
+        "Colab의 CPU, GPU 및 TPU 런타임(비용 보호 포함).",
     ),
     (SESSIONS_EMPTY_TITLE, "실행 중인 런타임이 없습니다"),
     (
         SESSIONS_EMPTY_BODY,
-        "세션을 시작하면 GPU 또는 TPU 런타임을 사용할 수 있습니다. 브라우저에서 연 런타임을 포함하여 저장된 모든 계정의 런타임이 여기에 표시됩니다.",
+        "세션을 시작하면 CPU, GPU 또는 TPU 런타임을 사용할 수 있습니다. 브라우저에서 연 런타임을 포함하여 저장된 모든 계정의 런타임이 여기에 표시됩니다.",
     ),
     (
         PLUGINS_SUBTITLE,
@@ -43,7 +43,7 @@ pub(super) const MESSAGES: Messages = &[
     (SETTINGS_GENERAL_TITLE, "일반"),
     (
         SETTINGS_GENERAL_DESCRIPTION,
-        "Colab Playground의 표시 언어와 모양.",
+        "Colab Playground의 표시 언어와 모양, 그리고 창을 닫을 때의 동작.",
     ),
     (SETTINGS_LANGUAGE_TITLE, "언어"),
     (
@@ -61,6 +61,29 @@ pub(super) const MESSAGES: Messages = &[
         SETTINGS_APPEARANCE_DESCRIPTION,
         "[시스템]은 운영 체제의 밝은 모드 또는 어두운 모드를 따르며, 모드가 바뀌어도 따라갑니다.",
     ),
+    (SETTINGS_TRAY_TITLE, "트레이에서 계속 실행"),
+    (
+        SETTINGS_TRAY_DESCRIPTION,
+        "창을 닫아도 Colab Playground가 계속 실행되며 아이콘이 시스템 트레이에 남습니다. 포트 포워딩은 열린 채로 유지되고 런타임 과금도 계속됩니다. 종료는 아이콘 메뉴에서 하세요.",
+    ),
+    (
+        SETTINGS_TRAY_UNAVAILABLE,
+        "이 데스크톱에는 트레이 아이콘이 표시되지 않으므로 창을 닫으면 종료됩니다. 트레이를 사용할 수 있게 되면(GNOME에서는 AppIndicator 확장이 필요합니다) 이 설정을 껐다가 다시 켜세요.",
+    ),
+    (
+        SETTINGS_TRAY_FAILED,
+        "시스템 트레이에 아이콘을 추가하지 못해 창을 닫으면 종료됩니다. 이 설정을 껐다가 다시 켜면 다시 시도합니다.",
+    ),
+    (SETTINGS_MENU_BAR_TITLE, "메뉴 막대에서 계속 실행"),
+    (
+        SETTINGS_MENU_BAR_DESCRIPTION,
+        "창을 닫아도 Colab Playground가 계속 실행되며 아이콘이 메뉴 막대에 남습니다. 포트 포워딩은 열린 채로 유지되고 런타임 과금도 계속됩니다. 종료는 아이콘 메뉴에서 하세요.",
+    ),
+    (
+        SETTINGS_MENU_BAR_FAILED,
+        "메뉴 막대에 아이콘을 추가하지 못해 창을 닫으면 종료됩니다. 이 설정을 껐다가 다시 켜면 다시 시도합니다.",
+    ),
+    (TRAY_OPEN, "Colab Playground 열기"),
     (SETTINGS_ABOUT_TITLE, "정보"),
     (
         SETTINGS_ABOUT_DESCRIPTION,
@@ -585,7 +608,6 @@ pub(super) const MESSAGES: Messages = &[
         ERR_CODE_FAILED,
         "코드가 실패했습니다. 종료 코드가 0이 아니었거나 런타임의 다른 무언가가 종료했습니다.",
     ),
-    (ERR_HEALTH_CHECK_FAILED, "서비스가 응답하지 않았습니다."),
     (ERR_GIT_FAILED, "Git 저장소를 다운로드하지 못했습니다."),
     (ERR_INSTALL_FAILED, "Colab CLI를 설치하지 못했습니다."),
     (ERR_HTTP, "네트워크 요청이 실패했습니다."),
@@ -666,6 +688,7 @@ pub(super) const MESSAGES: Messages = &[
     (SESSIONS_COUNT_ONE, "런타임 1개"),
     (SESSIONS_COUNT_MANY, "런타임 {count}개"),
     (SESSIONS_STARTING, "{name} 시작 중"),
+    (SESSIONS_START_FAILED, "{name} 시작 실패"),
     (RUNTIME_HARDWARE, "하드웨어"),
     (RUNTIME_UPTIME, "실행 시간"),
     (RUNTIME_RATE, "소비 속도"),
@@ -799,7 +822,6 @@ pub(super) const MESSAGES: Messages = &[
         "취소하면 이 작업으로 만든 런타임을 모두 중지하므로 과금되는 런타임이 남지 않습니다.",
     ),
     (NEW_READY, "{name} 런타임이 준비되었습니다."),
-    (NEW_FAILED, "런타임을 시작하지 못했습니다"),
     (
         NEW_CANCELLED,
         "취소했습니다. 실행 중으로 남은 것은 없습니다.",
@@ -913,7 +935,7 @@ pub(super) const MESSAGES: Messages = &[
     ),
     (
         QUIT_LEAVE_EXPLAINED,
-        "실행 중인 채로 두면 앱을 닫은 후에도 컴퓨팅 단위를 계속 소비합니다. 자동 중지가 설정된 런타임은 앱이 아니라 런타임 자체의 워치독이 중지합니다.",
+        "실행 중인 채로 두면 앱을 닫은 후에도 컴퓨팅 단위를 계속 소비합니다. 자동 중지가 설정된 런타임은 앱이 아니라 런타임 자체의 워치독이 중지합니다. 아무것도 연결되어 있지 않은 런타임은 Colab이 종료할 수도 있으며, 그 위에서 실행 중인 작업도 함께 종료됩니다.",
     ),
     (QUIT_STOPPING, "모든 런타임을 중지하는 중…"),
     (
@@ -1454,5 +1476,41 @@ pub(super) const MESSAGES: Messages = &[
     (
         ERR_DRIVE_NOT_CONNECTED,
         "Google 드라이브를 연결하지 못했습니다.",
+    ),
+    (
+        ERR_ACCELERATOR_UNAVAILABLE,
+        "지금 Colab에 이 하드웨어의 여유가 없습니다.",
+    ),
+    (
+        PROV_WAITING,
+        "Colab에 남는 {accelerator} 없음 – 기다리는 중({waited} 경과, 최대 {max}, 요청 {count}회)…",
+    ),
+    (
+        PROV_WAITED,
+        "Colab에 남는 {accelerator} 없음 – {waited} 기다림(요청 {count}회)",
+    ),
+    (PROV_WAITING_HEADLINE, "남는 {accelerator} 기다리는 중"),
+    (DEF_MAX_WAIT, "빈 하드웨어를 기다리는 최대 시간"),
+    (
+        DEF_MAX_WAIT_HINT,
+        "선택한 하드웨어에 Colab의 여유가 없으면 '시도 간 대기 시간'마다 다시 요청하며 최대 이 시간만큼 기다립니다. 기다리는 동안에는 과금되지 않습니다. 0이면 기다리지 않습니다.",
+    ),
+    (
+        PROV_MAX_WAIT_HINT,
+        "기다리는 동안에는 과금되지 않습니다. 0이면 기다리지 않습니다.",
+    ),
+    (PROV_RATE_CARD, "{card}: {rate}"),
+    (PROV_RATE_UNKNOWN, "아직 알 수 없음"),
+    (PROV_RATE_CARD_MEASURED, "{card}: {age} 측정."),
+    (PROV_RATE_CARD_PUBLISHED, "{card}: 다른 사용자가 공개한 값."),
+    (PROV_RATE_CARD_UNKNOWN, "{card}: 공개된 값 없음."),
+    (
+        PROV_RATE_UNTIL_MEASURED,
+        "앱이 측정하면 측정값으로 바뀝니다.",
+    ),
+    (FMT_SENTENCES, "{first} {second}"),
+    (
+        SWITCH_COLAB_MAY_END,
+        "이 중 아무것도 연결되어 있지 않은 런타임은 Colab이 종료할 수 있으며, 그 위에서 실행 중인 작업도 함께 종료됩니다.",
     ),
 ];

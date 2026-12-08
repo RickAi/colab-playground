@@ -102,14 +102,44 @@ impl Accelerator {
         matches!(self, Accelerator::TpuV5e1 | Accelerator::TpuV6e1)
     }
 
-    /// False for accelerators with a single machine shape (`--high-mem` is ignored or rejected).
+    /// False for accelerators with a single machine shape: Colab ignores `--high-mem` for L4 and
+    /// the TPUs, and fails a G4 or H100 request that has it.
     pub fn supports_high_mem(self) -> bool {
         !matches!(
             self,
-            Accelerator::L4 | Accelerator::G4 | Accelerator::TpuV5e1 | Accelerator::TpuV6e1
+            Accelerator::L4
+                | Accelerator::G4
+                | Accelerator::H100
+                | Accelerator::TpuV5e1
+                | Accelerator::TpuV6e1
         )
     }
+
+    /// GPU memory sizes (GiB) Colab hands out for an accelerator: an A100 is 40 or 80 GB, and
+    /// which one cannot be requested. Empty for hardware without a GPU.
+    pub fn vram_choices_gib(self) -> &'static [u32] {
+        match self {
+            Accelerator::T4 => &[15],
+            Accelerator::L4 => &[22],
+            Accelerator::A100 => &[40, 80],
+            Accelerator::H100 => &[80],
+            Accelerator::G4 => &[96],
+            Accelerator::None | Accelerator::TpuV5e1 | Accelerator::TpuV6e1 => &[],
+        }
+    }
+
+    /// Which of [`Accelerator::vram_choices_gib`] a card is whose `nvidia-smi` total is
+    /// `vram_mib`: the total is near the size, not always at it.
+    pub fn vram_choice_gib(self, vram_mib: u32) -> Option<u32> {
+        self.vram_choices_gib()
+            .iter()
+            .copied()
+            .min_by_key(|gib| (gib * MIB_PER_GIB).abs_diff(vram_mib))
+    }
 }
+
+/// GPU memory is reported in MiB and sold in GiB.
+pub const MIB_PER_GIB: u32 = 1024;
 
 /// Validates a session name: 1–63 chars of `[A-Za-z0-9._-]`, starting
 /// alphanumeric. Names end up in state files and ssh `ProxyCommand`s.
@@ -212,14 +242,22 @@ pub struct HardwareRate {
     pub accelerator: Accelerator,
     /// False where the accelerator has a single machine shape.
     pub high_mem: bool,
+    /// The card's memory (GiB) where the accelerator comes in several sizes: Colab picks the
+    /// size, and the rate differs between them.
+    pub vram_gib: Option<u32>,
     pub reading: RateReading,
 }
 
 impl HardwareRate {
-    /// Whether a runtime requested with these options gets this hardware.
+    /// Whether a runtime requested with these options can get this hardware.
     pub fn matches(&self, accelerator: Accelerator, high_mem: bool) -> bool {
         self.accelerator == accelerator
             && self.high_mem == (high_mem && accelerator.supports_high_mem())
+    }
+
+    fn same_hardware(&self, other: &HardwareRate) -> bool {
+        (self.accelerator, self.high_mem, self.vram_gib)
+            == (other.accelerator, other.high_mem, other.vram_gib)
     }
 }
 
@@ -291,6 +329,22 @@ impl TrackedSession {
         end.duration_since(self.started_at()).unwrap_or_default()
     }
 
+    /// Its measured rate, as what its hardware burns. `None` before it was measured, and for an
+    /// accelerator that comes in several sizes when the probe did not tell which one it got.
+    pub fn hardware_rate(&self) -> Option<HardwareRate> {
+        let reading = self.measured_rate?;
+        let vram_gib = match self.accelerator.vram_choices_gib() {
+            [_, _, ..] => Some(self.accelerator.vram_choice_gib(self.vram_mib?)?),
+            _ => None,
+        };
+        Some(HardwareRate {
+            accelerator: self.accelerator,
+            high_mem: self.high_mem && self.accelerator.supports_high_mem(),
+            vram_gib,
+            reading,
+        })
+    }
+
     /// Earliest of the app-side runtime limit and the deadline the runtime's
     /// watchdog enforces.
     pub fn auto_stop_at(&self) -> Option<SystemTime> {
@@ -348,21 +402,15 @@ impl Ledger {
     /// sessions of every account.
     pub fn measured_rates(&self) -> Vec<HardwareRate> {
         let mut latest: Vec<HardwareRate> = Vec::new();
-        for e in &self.entries {
-            let Some(reading) = e.measured_rate else {
-                continue;
-            };
-            match latest
-                .iter_mut()
-                .find(|r| r.matches(e.accelerator, e.high_mem))
-            {
-                Some(r) if reading.at > r.reading.at => r.reading = reading,
+        for rate in self
+            .entries
+            .iter()
+            .filter_map(TrackedSession::hardware_rate)
+        {
+            match latest.iter_mut().find(|r| r.same_hardware(&rate)) {
+                Some(r) if rate.reading.at > r.reading.at => *r = rate,
                 Some(_) => {}
-                None => latest.push(HardwareRate {
-                    accelerator: e.accelerator,
-                    high_mem: e.high_mem && e.accelerator.supports_high_mem(),
-                    reading,
-                }),
+                None => latest.push(rate),
             }
         }
         latest
@@ -491,11 +539,7 @@ impl Ledger {
             let latest = self.measured_rates();
             let mut drop = stopped - 200;
             self.entries.retain(|e| {
-                let holds_rate = e.measured_rate.is_some_and(|reading| {
-                    latest
-                        .iter()
-                        .any(|r| r.matches(e.accelerator, e.high_mem) && r.reading == reading)
-                });
+                let holds_rate = e.hardware_rate().is_some_and(|rate| latest.contains(&rate));
                 if drop > 0 && e.stopped.is_some() && !holds_rate {
                     drop -= 1;
                     false
@@ -601,6 +645,14 @@ mod tests {
         assert_eq!(Accelerator::TpuV6e1.new_flags(), vec!["--tpu", "v6e1"]);
         assert!(Accelerator::None.new_flags().is_empty());
         assert!(!Accelerator::L4.supports_high_mem());
+        assert!(!Accelerator::G4.supports_high_mem());
+        assert!(!Accelerator::H100.supports_high_mem());
+        assert!(Accelerator::A100.supports_high_mem());
+        assert!(Accelerator::T4.supports_high_mem());
+        assert_eq!(Accelerator::A100.vram_choice_gib(40_960), Some(40));
+        assert_eq!(Accelerator::A100.vram_choice_gib(81_920), Some(80));
+        assert_eq!(Accelerator::L4.vram_choice_gib(23_034), Some(22));
+        assert_eq!(Accelerator::None.vram_choice_gib(1_024), None);
         assert_eq!(
             serde_json::to_string(&Accelerator::TpuV5e1).unwrap(),
             "\"V5E1\""
@@ -751,6 +803,37 @@ mod tests {
         assert_eq!(rate(Accelerator::L4, false), Some(4.82));
         assert_eq!(rate(Accelerator::L4, true), Some(4.82));
         assert_eq!(rate(Accelerator::A100, false), None);
+    }
+
+    #[test]
+    fn an_a100_is_measured_per_card() {
+        let t = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let a100 = |name: &str, vram_mib, rate: f64, at| TrackedSession {
+            accelerator: Accelerator::A100,
+            vram_mib,
+            measured_rate: Some(RateReading {
+                cu_per_hour: rate,
+                at: t(at),
+            }),
+            ..live(name, None)
+        };
+        let mut ledger = Ledger::in_memory();
+        for e in [
+            a100("small", Some(40_960), 5.4, 10),
+            a100("big", Some(81_920), 6.9, 20),
+            a100("newer-small", Some(40_960), 5.6, 30),
+            // Which card it got is not known, so its reading is no card's.
+            a100("unprobed", None, 9.9, 40),
+        ] {
+            ledger.upsert(e).unwrap();
+        }
+        let mut rates: Vec<(Option<u32>, f64)> = ledger
+            .measured_rates()
+            .iter()
+            .map(|r| (r.vram_gib, r.reading.cu_per_hour))
+            .collect();
+        rates.sort_by_key(|(gib, _)| *gib);
+        assert_eq!(rates, [(Some(40), 5.6), (Some(80), 6.9)]);
     }
 
     #[test]

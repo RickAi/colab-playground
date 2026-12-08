@@ -13,13 +13,15 @@ use ely_gpui_component::{
     theme::{ActiveTheme, TextSize},
     typography::Caption,
 };
-use gpui::{AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, Styled, div};
+use gpui::{
+    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
+};
 
 use crate::{
     errors, format,
     i18n::{keys, tr, tr_args, tr_count},
     route::Route,
-    state::{AppState, EndReason, Load, Op, ProvisionPhase},
+    state::{AppState, EndReason, Load, Op, Overlay, ProvisionPhase, Start},
     ui::{
         error_view,
         parts::{busy_line, cancel_work_button, step_icon},
@@ -33,8 +35,23 @@ pub use card::{
 };
 
 pub const NEW_SESSION_SELECTOR: &str = "sessions-new";
-/// Selector of the provisioning card shown while the dialog is hidden.
+/// Selector of the cards of the starts that the dialog does not show.
 pub const PROVISIONING_SELECTOR: &str = "sessions-provisioning";
+
+/// Selector of the card of the start of `name`.
+pub fn start_selector(name: &str) -> String {
+    format!("start {name}")
+}
+pub fn start_show_selector(name: &str) -> String {
+    format!("start-show {name}")
+}
+pub fn start_cancel_selector(name: &str) -> String {
+    format!("start-cancel {name}")
+}
+/// Selector of Close on the card of a start that failed.
+pub fn start_dismiss_selector(name: &str) -> String {
+    format!("start-dismiss {name}")
+}
 pub const ENDED_SELECTOR: &str = "sessions-ended";
 /// Selector of the empty state when every account was listed and nothing runs.
 pub const EMPTY_SELECTOR: &str = "sessions-empty";
@@ -223,25 +240,57 @@ fn groups(
         .collect()
 }
 
-/// Provisioning under way while the dialog is hidden: progress, Show and Cancel.
+/// The starts that the dialog does not show: those under way with their progress, Show and
+/// Cancel, and those that failed meanwhile with why, Show and Close.
 fn provisioning(state: &AppState, handle: &Entity<AppState>, cx: &App) -> Option<AnyElement> {
-    let session = state.new_session()?;
-    if session.phase != ProvisionPhase::Running || state.overlay().is_some() {
+    let in_dialog = match state.overlay() {
+        Some(Overlay::NewSession) => state.shown_start(),
+        _ => None,
+    };
+    let cards: Vec<AnyElement> = state
+        .starts()
+        .iter()
+        .filter(|start| Some(start.id) != in_dialog)
+        .filter_map(|start| start_card(start, state, handle, cx))
+        .collect();
+    if cards.is_empty() {
         return None;
     }
-    let cancelling = state.is_cancelling_provision();
-    let (show, cancel) = (handle.clone(), handle.clone());
     Some(
         tagged(
             PROVISIONING_SELECTOR,
+            div().flex().flex_col().gap_3().w_full().children(cards),
+        )
+        .w_full()
+        .into_any_element(),
+    )
+}
+
+fn start_card(
+    start: &Start,
+    state: &AppState,
+    handle: &Entity<AppState>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let (id, session) = (start.id, &start.session);
+    let name = session.spec.name.as_str();
+    let show = handle.clone();
+    let show_button = tagged(
+        start_show_selector(name),
+        Button::new(
+            SharedString::from(format!("start-show-{id}")),
+            tr(cx, keys::ACTION_SHOW),
+        )
+        .variant(ButtonVariant::Ghost)
+        .on_click(move |_, _, cx| show.update(cx, |state, cx| state.show_start(id, cx))),
+    );
+    let card = match &session.phase {
+        ProvisionPhase::Running => {
+            let cancel = handle.clone();
             Card::new()
                 .header(
-                    CardHeader::new(tr_args(
-                        cx,
-                        keys::SESSIONS_STARTING,
-                        &[("name", &session.spec.name)],
-                    ))
-                    .description(progress::headline(&session.progress, cx)),
+                    CardHeader::new(tr_args(cx, keys::SESSIONS_STARTING, &[("name", name)]))
+                        .description(progress::headline(&session.progress, cx)),
                 )
                 .child(progress::render(&session.progress, true, cx))
                 .children(progress::no_answer_note(
@@ -253,23 +302,50 @@ fn provisioning(state: &AppState, handle: &Entity<AppState>, cx: &App) -> Option
                     div()
                         .flex()
                         .gap_2()
-                        .child(
-                            Button::new("provisioning-show", tr(cx, keys::ACTION_SHOW))
-                                .variant(ButtonVariant::Ghost)
-                                .on_click(move |_, _, cx| {
-                                    show.update(cx, |state, cx| state.open_new_session(cx))
-                                }),
-                        )
+                        .child(show_button)
                         .child(cancel_work_button(
-                            "provisioning-cancel",
-                            cancelling,
-                            move |_, cx| cancel.update(cx, |state, cx| state.cancel_provision(cx)),
+                            start_cancel_selector(name),
+                            state.is_cancelling_start(id),
+                            move |_, cx| cancel.update(cx, |state, cx| state.cancel_start(id, cx)),
                             cx,
                         )),
-                ),
-        )
-        .w_full()
-        .into_any_element(),
+                )
+        }
+        ProvisionPhase::Failed(error) => {
+            let dismiss = handle.clone();
+            Card::new()
+                .header(CardHeader::new(tr_args(
+                    cx,
+                    keys::SESSIONS_START_FAILED,
+                    &[("name", name)],
+                )))
+                .child(InlineMessage::new(
+                    Severity::Danger,
+                    errors::explain(error, false, cx).message,
+                ))
+                .child(
+                    div().flex().gap_2().child(show_button).child(tagged(
+                        start_dismiss_selector(name),
+                        Button::new(
+                            SharedString::from(format!("start-dismiss-{id}")),
+                            tr(cx, keys::ACTION_CLOSE),
+                        )
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(move |_, _, cx| {
+                            dismiss.update(cx, |state, cx| state.dismiss_start(id, cx))
+                        }),
+                    )),
+                )
+        }
+        // The dialog showed how it ended, or the start is done with.
+        ProvisionPhase::Editing | ProvisionPhase::Ready(_) | ProvisionPhase::Cancelled => {
+            return None;
+        }
+    };
+    Some(
+        tagged(start_selector(name), card)
+            .w_full()
+            .into_any_element(),
     )
 }
 

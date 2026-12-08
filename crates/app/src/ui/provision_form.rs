@@ -1,13 +1,13 @@
 //! The options for a new runtime, shared by the New session dialog and the plugin run form:
-//! hardware, the minimum GPU memory (with the A100 40/80 GB explanation), attempts, what to
-//! do when they run out, and the cost limits. Values start from `Defaults`; edits apply to
+//! hardware, the minimum GPU memory (with the A100 40/80 GB explanation), how long to wait for
+//! a free machine, attempts, what to do when they run out, and the cost limits. Values start from `Defaults`; edits apply to
 //! this one action only. Each control's wrapper carries the selector `prov <field>`.
 
 use std::{rc::Rc, time::SystemTime};
 
 use colab_playground_core::{
     provision::ProvisionSpec,
-    usage::{RateReading, published_rate},
+    usage::{ExpectedRate, RateFigure},
 };
 use ely_gpui_component::{layout::bring_into_view, theme::ActiveTheme, typography::Caption};
 use gpui::{
@@ -18,7 +18,11 @@ use gpui::{
 use crate::{
     format,
     i18n::{keys, tr, tr_args},
-    ui::{parts::field_label, runtime_options::Controls, tagged},
+    ui::{
+        parts::field_label,
+        runtime_options::{Controls, MIB_PER_GIB},
+        tagged,
+    },
 };
 
 pub type SpecEdit = Rc<dyn Fn(&mut App, &dyn Fn(&mut ProvisionSpec))>;
@@ -27,9 +31,73 @@ pub fn field_selector(field: &str) -> String {
     format!("prov {field}")
 }
 
-/// The burn rate's selector carries the value it draws, so a test can tell what the row reads.
+/// The burn rate's selector carries the value it draws, so a test can tell what the row reads:
+/// one per line, a line per card where the hardware comes in several sizes.
 pub fn rate_selector(value: &str) -> String {
     format!("{} {value}", field_selector("rate"))
+}
+
+/// What the burn rate row says: a line per card it can get (one line for hardware that comes in
+/// a single size), and where each figure comes from. `now` is the clock the measurements came
+/// with ([`crate::state::AppState::expected_rates`]).
+fn rate_lines(
+    rates: &[ExpectedRate],
+    now: Option<SystemTime>,
+    cx: &App,
+) -> (Vec<SharedString>, SharedString) {
+    let rate_text = |figure: Option<RateFigure>| match figure {
+        Some(figure) => format::approx(cx, &format::cu_rate(cx, figure.cu_per_hour())),
+        None => tr(cx, keys::PROV_RATE_UNKNOWN),
+    };
+    let age = |at: SystemTime| format::age(cx, at, now.unwrap_or(at));
+    let mut lines = Vec::new();
+    let mut hints = Vec::new();
+    for rate in rates {
+        let Some(gib) = rate.vram_gib else {
+            lines.push(rate_text(rate.figure));
+            hints.push(match rate.figure {
+                Some(RateFigure::Measured(reading)) => {
+                    tr_args(cx, keys::PROV_RATE_MEASURED, &[("age", &age(reading.at))])
+                }
+                // Hardware that comes in a single size always has a published figure.
+                _ => tr(cx, keys::PROV_RATE_PUBLISHED),
+            });
+            continue;
+        };
+        let size = format::vram(cx, gib * MIB_PER_GIB);
+        let card: (&str, &str) = ("card", &size);
+        lines.push(tr_args(
+            cx,
+            keys::PROV_RATE_CARD,
+            &[card, ("rate", &rate_text(rate.figure))],
+        ));
+        hints.push(match rate.figure {
+            Some(RateFigure::Measured(reading)) => tr_args(
+                cx,
+                keys::PROV_RATE_CARD_MEASURED,
+                &[card, ("age", &age(reading.at))],
+            ),
+            Some(RateFigure::Published(_)) => tr_args(cx, keys::PROV_RATE_CARD_PUBLISHED, &[card]),
+            None => tr_args(cx, keys::PROV_RATE_CARD_UNKNOWN, &[card]),
+        });
+    }
+    let waits = rates
+        .iter()
+        .any(|r| r.vram_gib.is_some() && !matches!(r.figure, Some(RateFigure::Measured(_))));
+    if waits {
+        hints.push(tr(cx, keys::PROV_RATE_UNTIL_MEASURED));
+    }
+    let hint = hints
+        .into_iter()
+        .reduce(|first, second| {
+            tr_args(
+                cx,
+                keys::FMT_SENTENCES,
+                &[("first", &first), ("second", &second)],
+            )
+        })
+        .unwrap_or_default();
+    (lines, hint)
 }
 
 fn row(
@@ -111,11 +179,11 @@ fn set<T: Copy + 'static>(
 
 /// The options for `spec`; `prefix` keeps element ids apart when two forms exist. With
 /// `scroll` (the area the form scrolls in), a limit switched on brings its row into view.
-/// `rate` is `AppState::measured_rate` of `spec`.
+/// `rates` is `AppState::expected_rates` of `spec`.
 pub fn render(
     prefix: &'static str,
     spec: &ProvisionSpec,
-    rate: Option<(RateReading, SystemTime)>,
+    rates: (Vec<ExpectedRate>, Option<SystemTime>),
     edit: SpecEdit,
     scroll: Option<&ScrollHandle>,
     cx: &App,
@@ -133,6 +201,7 @@ pub fn render(
         spec.min_vram_mib,
         set(&edit, |spec, v| spec.min_vram_mib = v),
     );
+    let max_wait = controls.max_wait(spec.max_wait, set(&edit, |spec, v| spec.max_wait = v));
     let attempts = controls.attempts(spec.attempts(), set(&edit, |spec, v| spec.max_attempts = v));
     let exhausted = controls.on_exhausted(
         spec.on_exhausted,
@@ -155,24 +224,15 @@ pub fn render(
         guard.idle_timeout,
         set(&edit, |spec, v| spec.guard.idle_timeout = v),
     );
-    // What the runtime being set up will burn is not known before it runs: the figure is the
+    // What the runtime being set up will burn is not known before it runs: each figure is the
     // one measured on the same hardware, or one other users published until then, so it is
-    // marked as an estimate.
-    let rate_text = |rate: f64| format::approx(cx, &format::cu_rate(cx, rate));
-    let (rate_value, rate_hint) = match rate {
-        Some((reading, now)) => (
-            rate_text(reading.cu_per_hour),
-            tr_args(
-                cx,
-                keys::PROV_RATE_MEASURED,
-                &[("age", &format::age(cx, reading.at, now))],
-            ),
-        ),
-        None => (
-            rate_text(published_rate(spec.accelerator, spec.high_mem)),
-            tr(cx, keys::PROV_RATE_PUBLISHED),
-        ),
-    };
+    // marked as an estimate. Colab picks an A100's card, and the rate differs between them.
+    let (rate_lines, rate_hint) = rate_lines(&rates.0, rates.1, cx);
+    let rate_value = div().flex().flex_col().items_end().children(
+        rate_lines
+            .into_iter()
+            .map(|line| tagged(rate_selector(&line), div().child(line))),
+    );
     let limit_row = |field: &'static str,
                      on: bool,
                      label: SharedString,
@@ -203,7 +263,7 @@ pub fn render(
             "rate",
             tr(cx, keys::RUNTIME_RATE),
             Some(rate_hint),
-            tagged(rate_selector(&rate_value), div().child(rate_value)),
+            rate_value,
             cx,
         ),
     ];
@@ -217,6 +277,13 @@ pub fn render(
         ));
     }
     rows.extend([
+        row(
+            "max_wait",
+            tr(cx, keys::DEF_MAX_WAIT),
+            Some(tr(cx, keys::PROV_MAX_WAIT_HINT)),
+            max_wait,
+            cx,
+        ),
         row(
             "attempts",
             tr(cx, keys::DEF_ATTEMPTS),

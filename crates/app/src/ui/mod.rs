@@ -17,7 +17,7 @@ pub mod titlebar;
 pub mod usage;
 
 use ely_gpui_component::forms::TextInput;
-use gpui::{Div, Entity, InteractiveElement, IntoElement, ParentElement, div};
+use gpui::{App, Div, Entity, InteractiveElement, IntoElement, ParentElement, div};
 
 /// Wraps `element` in a plain `div` that carries `selector` for
 /// `VisualTestContext::debug_bounds` in test builds (gpui records selectors only with its
@@ -74,6 +74,38 @@ impl Inputs {
             InputSlot::ForwardLocal => Some(self.forward_local.clone()),
             InputSlot::Health => Some(self.health.clone()),
             InputSlot::Field(id) => self.field(id),
+            InputSlot::Code => Some(self.code.clone()),
+            InputSlot::ColabPath => Some(self.colab_path.clone()),
+            InputSlot::ColabPython => Some(self.colab_python.clone()),
+            InputSlot::HfQuery => Some(self.hf_query.clone()),
         }
+    }
+
+    /// What every field but the masked ones shows now: the fields go with their window, so a
+    /// window closing into the tray hands this to the next one.
+    pub fn texts(&self, cx: &App) -> Vec<(crate::state::InputSlot, String)> {
+        use crate::state::InputSlot;
+        let fixed = [
+            InputSlot::SessionName,
+            InputSlot::RunSessionName,
+            InputSlot::PluginSource,
+            InputSlot::ForwardRemote,
+            InputSlot::ForwardLocal,
+            InputSlot::Health,
+            InputSlot::Code,
+            InputSlot::ColabPath,
+            InputSlot::ColabPython,
+            InputSlot::HfQuery,
+        ];
+        let fields = self.fields.keys().cloned().map(InputSlot::Field);
+        fixed
+            .into_iter()
+            .chain(fields)
+            .filter_map(|slot| {
+                let input = self.slot(&slot)?;
+                let input = input.read(cx);
+                (!input.is_masked()).then(|| (slot, input.text().to_owned()))
+            })
+            .collect()
     }
 }

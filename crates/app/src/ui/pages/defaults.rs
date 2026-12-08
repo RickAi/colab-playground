@@ -98,6 +98,7 @@ pub fn defaults_section(state: &AppState, handle: &Entity<AppState>, cx: &App) -
             })),
     );
     let attempts = controls.attempts(d.max_attempts, edit(handle, |d, v| d.max_attempts = v));
+    let max_wait = controls.max_wait(d.max_wait, edit(handle, |d, v| d.max_wait = v));
     let exhausted = controls.on_exhausted(d.on_exhausted, edit(handle, |d, v| d.on_exhausted = v));
     let accelerator = controls.accelerator(d.accelerator, edit(handle, |d, v| d.accelerator = v));
     let high_mem = controls.high_mem(d.high_mem, edit(handle, |d, on| d.high_mem = on));
@@ -170,6 +171,13 @@ pub fn defaults_section(state: &AppState, handle: &Entity<AppState>, cx: &App) -
                 d.retry_delay,
                 edit(handle, |d, v: Duration| d.retry_delay = v),
             ),
+            cx,
+        ))
+        .row(row(
+            "max_wait",
+            keys::DEF_MAX_WAIT,
+            Some(tr(cx, keys::DEF_MAX_WAIT_HINT)),
+            max_wait,
             cx,
         ))
         .row(row(

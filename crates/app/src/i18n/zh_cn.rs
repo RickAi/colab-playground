@@ -19,12 +19,12 @@ pub(super) const MESSAGES: Messages = &[
     (OVERVIEW_SUBTITLE, "运行环境、账号和运行时一目了然。"),
     (
         SESSIONS_SUBTITLE,
-        "Colab 上的 GPU 与 TPU 运行时，附带费用保护。",
+        "Colab 上的 CPU、GPU 与 TPU 运行时，附带费用保护。",
     ),
     (SESSIONS_EMPTY_TITLE, "当前没有运行时"),
     (
         SESSIONS_EMPTY_BODY,
-        "新建会话即可获得 GPU 或 TPU 运行时。所有已保存账号上的运行时都会显示在这里，包括在浏览器中打开的。",
+        "新建会话即可获得 CPU、GPU 或 TPU 运行时。所有已保存账号上的运行时都会显示在这里，包括在浏览器中打开的。",
     ),
     (
         PLUGINS_SUBTITLE,
@@ -43,7 +43,7 @@ pub(super) const MESSAGES: Messages = &[
     (SETTINGS_GENERAL_TITLE, "常规"),
     (
         SETTINGS_GENERAL_DESCRIPTION,
-        "Colab Playground 的显示语言和外观。",
+        "Colab Playground 的显示语言和外观，以及关闭窗口时的行为。",
     ),
     (SETTINGS_LANGUAGE_TITLE, "语言"),
     (
@@ -61,6 +61,29 @@ pub(super) const MESSAGES: Messages = &[
         SETTINGS_APPEARANCE_DESCRIPTION,
         "“跟随系统”会随操作系统的浅色或深色模式自动切换。",
     ),
+    (SETTINGS_TRAY_TITLE, "在托盘中保持运行"),
+    (
+        SETTINGS_TRAY_DESCRIPTION,
+        "关闭窗口后 Colab Playground 仍在运行，图标留在系统托盘。端口转发保持打开，运行时继续计费。从图标的菜单退出。",
+    ),
+    (
+        SETTINGS_TRAY_UNAVAILABLE,
+        "你的桌面不显示托盘图标，因此关闭窗口会退出。桌面有了托盘后（GNOME 上需要 AppIndicator 扩展），请将此项关闭后再打开。",
+    ),
+    (
+        SETTINGS_TRAY_FAILED,
+        "图标没能添加到系统托盘，因此关闭窗口会退出。将此项关闭后再打开即可重试。",
+    ),
+    (SETTINGS_MENU_BAR_TITLE, "在菜单栏中保持运行"),
+    (
+        SETTINGS_MENU_BAR_DESCRIPTION,
+        "关闭窗口后 Colab Playground 仍在运行，图标留在菜单栏。端口转发保持打开，运行时继续计费。从图标的菜单退出。",
+    ),
+    (
+        SETTINGS_MENU_BAR_FAILED,
+        "图标没能添加到菜单栏，因此关闭窗口会退出。将此项关闭后再打开即可重试。",
+    ),
+    (TRAY_OPEN, "打开 Colab Playground"),
     (SETTINGS_ABOUT_TITLE, "关于"),
     (SETTINGS_ABOUT_DESCRIPTION, "当前版本，以及设置保存在哪里。"),
     (SETTINGS_VERSION_TITLE, "版本"),
@@ -495,7 +518,6 @@ pub(super) const MESSAGES: Messages = &[
         ERR_CODE_FAILED,
         "代码运行失败：退出码不是 0，或被运行时上的其他程序结束。",
     ),
-    (ERR_HEALTH_CHECK_FAILED, "服务没有响应。"),
     (ERR_GIT_FAILED, "无法下载 Git 仓库。"),
     (ERR_INSTALL_FAILED, "安装 Colab CLI 失败。"),
     (ERR_HTTP, "网络请求失败。"),
@@ -555,6 +577,7 @@ pub(super) const MESSAGES: Messages = &[
     (SESSIONS_COUNT_ONE, "1 个运行时"),
     (SESSIONS_COUNT_MANY, "{count} 个运行时"),
     (SESSIONS_STARTING, "正在启动 {name}"),
+    (SESSIONS_START_FAILED, "无法启动 {name}"),
     (RUNTIME_HARDWARE, "硬件"),
     (RUNTIME_UPTIME, "已运行"),
     (RUNTIME_RATE, "消耗速度"),
@@ -667,7 +690,6 @@ pub(super) const MESSAGES: Messages = &[
         "取消会停止这次创建的运行时，不会留下任何计费。",
     ),
     (NEW_READY, "{name} 已就绪。"),
-    (NEW_FAILED, "无法启动运行时"),
     (NEW_CANCELLED, "已取消，没有留下任何运行时。"),
     (NEW_CHANGE, "修改选项"),
     (NEW_SHOW_SESSIONS, "在会话中查看"),
@@ -757,7 +779,7 @@ pub(super) const MESSAGES: Messages = &[
     (QUIT_UNKNOWN, "部分账号无法检查，可能还有其他运行时在运行。"),
     (
         QUIT_LEAVE_EXPLAINED,
-        "如果保留它们，应用关闭后仍会继续消耗计算单元。设置了自动停止的运行时会由其上的看门程序停止，不需要本应用。",
+        "如果保留它们，应用关闭后仍会继续消耗计算单元。设置了自动停止的运行时会由其上的看门程序停止，不需要本应用。没有任何连接的运行时也可能被 Colab 回收，上面运行的内容会随之结束。",
     ),
     (QUIT_STOPPING, "正在停止所有运行时…"),
     (QUIT_STOP_FAILED, "无法停止 {name}：{why}"),
@@ -1227,4 +1249,34 @@ pub(super) const MESSAGES: Messages = &[
         "你的 Google 云端硬盘已连接到这个运行时，直到它停止。它上面的任何代码都能读取、修改和删除你云端硬盘中的所有内容。",
     ),
     (ERR_DRIVE_NOT_CONNECTED, "无法连接 Google 云端硬盘。"),
+    (
+        ERR_ACCELERATOR_UNAVAILABLE,
+        "Colab 现在没有空闲的这种硬件。",
+    ),
+    (
+        PROV_WAITING,
+        "Colab 没有空闲的 {accelerator}，正在等待：已等 {waited}（最多 {max}），已申请 {count} 次…",
+    ),
+    (
+        PROV_WAITED,
+        "Colab 没有空闲的 {accelerator}，等了 {waited}，申请了 {count} 次",
+    ),
+    (PROV_WAITING_HEADLINE, "正在等待空闲的 {accelerator}"),
+    (DEF_MAX_WAIT, "等待空闲硬件的最长时间"),
+    (
+        DEF_MAX_WAIT_HINT,
+        "Colab 没有空闲的所选硬件时，隔一个“两次尝试之间的等待时间”再申请，最多等这么久。等待不计费；设为 0 则不等。",
+    ),
+    (PROV_MAX_WAIT_HINT, "等待不计费；设为 0 则不等。"),
+    (PROV_RATE_CARD, "{card}：{rate}"),
+    (PROV_RATE_UNKNOWN, "尚无数值"),
+    (PROV_RATE_CARD_MEASURED, "{card}：{age}测得。"),
+    (PROV_RATE_CARD_PUBLISHED, "{card}：其他用户公布的数值。"),
+    (PROV_RATE_CARD_UNKNOWN, "{card}：没有公布的数值。"),
+    (PROV_RATE_UNTIL_MEASURED, "本应用测得后会改用测得值。"),
+    (FMT_SENTENCES, "{first}{second}"),
+    (
+        SWITCH_COLAB_MAY_END,
+        "其中没有任何连接的运行时可能会被 Colab 回收，上面运行的内容会随之结束。",
+    ),
 ];

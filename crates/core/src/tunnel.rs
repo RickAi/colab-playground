@@ -63,10 +63,6 @@ impl TunnelSpec {
         }
         Ok(())
     }
-
-    pub fn local_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.local_port)
-    }
 }
 
 /// The path goes into an HTTP request line as it is, which a space or a control character would
@@ -358,7 +354,8 @@ fn decide_after_exit(
                 .detail(tail(text, 400)));
         }
         None => {
-            // `UP_TIMEOUT` exceeds the 10s quick-failure window, so check `gave_up` before resetting `quick`.
+            // `UP_TIMEOUT` exceeds the 10s quick-failure window, so check `gave_up` before
+            // resetting `quick`.
             if let Some(e) = gave_up {
                 let stderr_tail = tail(text, 400);
                 let detail = match (e.detail.is_empty(), stderr_tail.is_empty()) {

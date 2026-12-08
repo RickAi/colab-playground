@@ -58,7 +58,6 @@ pub(super) fn render(
                     handle.update(cx, |state, cx| state.edit_new_session(|spec| f(spec), cx))
                 })
             };
-            let blocked = state.is_provisioning();
             let form = div()
                 .flex()
                 .flex_col()
@@ -71,7 +70,7 @@ pub(super) fn render(
                 .child(provision_form::render(
                     "new",
                     &session.spec,
-                    state.measured_rate(&session.spec),
+                    state.expected_rates(&session.spec),
                     edit,
                     Some(&session.scroll),
                     cx,
@@ -98,7 +97,6 @@ pub(super) fn render(
                         Button::new(NEW_SESSION_START, start)
                             .primary()
                             .icon(IconName::Play)
-                            .disabled(blocked)
                             .on_click(move |_, _, cx| {
                                 let name = name.read(cx).text().to_owned();
                                 go.update(cx, |state, cx| state.start_provision(name, cx))
@@ -117,12 +115,23 @@ pub(super) fn render(
                 move |_, cx| cancel_handle.update(cx, |state, cx| state.cancel_provision(cx)),
                 cx,
             );
+            // Several starts can run: say which one this is.
             dialog
                 .child(
                     div()
-                        .text_size(theme.text_size(TextSize::Sm))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(progress::headline(&session.progress, cx)),
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Sm))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(tr_args(
+                                    cx,
+                                    keys::SESSIONS_STARTING,
+                                    &[("name", &session.spec.name)],
+                                )),
+                        )
+                        .child(Caption::new(progress::headline(&session.progress, cx))),
                 )
                 .child(progress::render(&session.progress, true, cx))
                 .children(progress::no_answer_note(
@@ -191,7 +200,11 @@ pub(super) fn render(
             dialog = match failed {
                 Some(error) => dialog.child(error_view::alert(
                     "provision",
-                    Some(tr(cx, keys::NEW_FAILED)),
+                    Some(tr_args(
+                        cx,
+                        keys::SESSIONS_START_FAILED,
+                        &[("name", &session.spec.name)],
+                    )),
                     error,
                     None,
                     handle,
