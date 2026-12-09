@@ -368,6 +368,29 @@ def _collect_models_from_workflows(wf_paths: list[Path]) -> list[dict[str, Any]]
             MODELS_DIR / "loras",
         )
 
+    if WF_QWEN_TO_H3:
+        add_task(
+            "qwen_image_2.1_bf16.safetensors",
+            "Comfy-Org/Qwen-Image-2.1_ComfyUI",
+            "main",
+            "split_files/diffusion_models/qwen_image_2.1_bf16.safetensors",
+            MODELS_DIR / "diffusion_models",
+        )
+        add_task(
+            "qwen3vl_8b_bf16.safetensors",
+            "Comfy-Org/Qwen-Image-2.1_ComfyUI",
+            "main",
+            "split_files/text_encoders/qwen3vl_8b_bf16.safetensors",
+            MODELS_DIR / "text_encoders",
+        )
+        add_task(
+            "qwen_image_2.1_vae_bf16.safetensors",
+            "Comfy-Org/Qwen-Image-2.1_ComfyUI",
+            "main",
+            "split_files/vae/qwen_image_2.1_vae_bf16.safetensors",
+            MODELS_DIR / "vae",
+        )
+
     # 3. Optional user extra LoRAs
     if EXTRA_LORAS:
         from huggingface_hub import HfApi
