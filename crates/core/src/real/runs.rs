@@ -183,50 +183,62 @@ impl RealBackend {
         env.push(("PLUGIN_RUN_ID".into(), run_id.clone()));
         env.push((vm::ENV_RUN_ID.into(), run_id.clone()));
         env.push((vm::ENV_SCRIPT_NAME.into(), script_name));
-        let launched = cli
-            .exec_json(
-                &state,
-                session,
-                &env,
-                &vm::plugin_launch_snippet(&plugin.script),
-                45,
-                cancel,
-            )
-            .map_err(|e| Error {
-                detail: redact(&e.detail, secrets),
-                ..e
-            });
-        // The CLI recorded the cell (with its --env prelude) in its local
-        // history; scrub the secrets from it right away, success or not.
-        self.scrub_history(session, secrets, events);
-        if let Err(e) = launched {
-            let mut recovered = false;
-            if matches!(
-                e.kind,
-                ErrorKind::ConnectionLost | ErrorKind::ExecTimeout | ErrorKind::Timeout
-            ) {
-                let nc = CancelToken::new();
-                let check_env = vec![
-                    (vm::ENV_RUN_ID.into(), run_id.clone()),
-                    (vm::ENV_LOG_OFFSET.into(), "0".into()),
-                ];
-                for attempt in 0..3 {
-                    if attempt > 0 && self.inner.cfg.clock.sleep(Duration::from_secs(2), cancel).is_err() {
-                        return Err(Error::cancelled());
-                    }
+        let launch_snippet = vm::plugin_launch_snippet(&plugin.script);
+        let mut launch_ok = false;
+        let mut last_launch_err: Option<Error> = None;
+        for launch_attempt in 0..3 {
+            if launch_attempt > 0
+                && self
+                    .inner
+                    .cfg
+                    .clock
+                    .sleep(Duration::from_secs(2), cancel)
+                    .is_err()
+            {
+                return Err(Error::cancelled());
+            }
+            let launched = cli
+                .exec_json(&state, session, &env, &launch_snippet, 25, cancel)
+                .map_err(|e| Error {
+                    detail: redact(&e.detail, secrets),
+                    ..e
+                });
+            // The CLI recorded the cell (with its --env prelude) in its local
+            // history; scrub the secrets from it right away, success or not.
+            self.scrub_history(session, secrets, events);
+            match launched {
+                Ok(_) => {
+                    launch_ok = true;
+                    break;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind,
+                        ErrorKind::ConnectionLost | ErrorKind::ExecTimeout | ErrorKind::Timeout
+                    ) =>
+                {
+                    // First check whether the worker actually started before the WS dropped.
+                    let nc = CancelToken::new();
+                    let check_env = vec![
+                        (vm::ENV_RUN_ID.into(), run_id.clone()),
+                        (vm::ENV_LOG_OFFSET.into(), "0".into()),
+                    ];
                     if let Ok(poll) = cli
-                        .exec_json(&state, session, &check_env, &vm::plugin_poll_snippet(), 30, &nc)
+                        .exec_json(&state, session, &check_env, &vm::plugin_poll_snippet(), 20, &nc)
                         .and_then(|v| vm::parse_poll(&v))
                         && (poll.alive || poll.status.is_some())
                     {
-                        recovered = true;
+                        launch_ok = true;
                         break;
                     }
+                    // Otherwise jupyter_kernel_client hung/dropped before sending the cell; retry.
+                    last_launch_err = Some(e);
                 }
+                Err(e) => return Err(e),
             }
-            if !recovered {
-                return Err(e);
-            }
+        }
+        if !launch_ok {
+            return Err(last_launch_err.unwrap_or_else(|| Error::new(ErrorKind::ConnectionLost)));
         }
         // The script runs now, whatever becomes of this app: a later one follows it from here.
         // Best effort, as a failed write only loses that.
