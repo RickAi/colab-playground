@@ -97,13 +97,13 @@ zh-CN = "VM 上的 ComfyUI 端口"
 [[inputs]]
 id = "background_model_sync"
 type = "bool"
-default = true
+default = false
 [inputs.label]
-en = "Open ComfyUI first and sync selected models in background"
-zh-CN = "先打开 ComfyUI 画布，后台高速同步所选模型"
+en = "Open ComfyUI before models finish downloading (background sync)"
+zh-CN = "不等模型下完就先打开 ComfyUI（后台同步，开启后初始会提示缺模型）"
 [inputs.help]
-en = "Opens ComfyUI as soon as workflows & custom nodes are ready, while downloading model weights in the background with automatic deduplication."
-zh-CN = "节点与工作流就绪后立即开放 ComfyUI，同时后台高速拉取勾选项对应的模型（自动去重，不重复下载）。"
+en = "Off by default so all selected models finish downloading before ComfyUI opens (zero missing-model warnings). Enable only if you want to inspect workflows immediately while weights download."
+zh-CN = "默认关闭：先高速并发下完所选工作流的全部模型再开放画布，打开即零缺失模型、直接可运行。仅在你想边下模型边看画布时才打开。"
 
 [[inputs]]
 id = "cloudflare_tunnel"

@@ -32,7 +32,7 @@ WF_LTX23 = E("PLUGIN_INPUT_WF_LTX23", "0") == "1"
 WF_ZIMAGE = E("PLUGIN_INPUT_WF_ZIMAGE", "0") == "1"
 
 COMFY_PORT = int(float(E("PLUGIN_INPUT_PORT", "8188") or 8188))
-BG_MODEL_SYNC = E("PLUGIN_INPUT_BACKGROUND_MODEL_SYNC", "1") == "1"
+BG_MODEL_SYNC = E("PLUGIN_INPUT_BACKGROUND_MODEL_SYNC", "0") == "1"
 CF_TUNNEL = E("PLUGIN_INPUT_CLOUDFLARE_TUNNEL", "1") == "1"
 EXTRA_LORAS = (E("PLUGIN_INPUT_EXTRA_LORAS", "") or "").strip()
 HF_TOKEN = (E("PLUGIN_HF_TOKEN", "") or "").strip()
@@ -405,39 +405,60 @@ def _collect_models_from_workflows(wf_paths: list[Path]) -> list[dict[str, Any]]
 
 
 def _sync_models(wf_paths: list[Path], update_run_status: bool = False) -> None:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     _sync_busy.set()
     try:
         tasks = _collect_models_from_workflows(wf_paths)
         total = len(tasks)
-        log_step(f"Deduplicated model download queue: {total} file(s).")
-        for idx, item in enumerate(tasks, start=1):
+        log_step(f"Deduplicated model download queue: {total} file(s) (3x concurrent).")
+        if update_run_status and total > 0:
+            write_status("running", "models", f"Syncing {total} deduplicated models (3x concurrent) ...", progress=0.02)
+
+        completed = 0
+        progress_lock = threading.Lock()
+
+        def _download_one(idx: int, item: dict[str, Any]) -> None:
+            nonlocal completed
             target: Path = item["target"]
             label = item["label"]
             if target.is_file() and target.stat().st_size > 1024:
                 log_step(f"[{idx}/{total}] {label} already present.")
-                continue
-            free_gb = shutil.disk_usage("/content").free / (1024**3)
-            if free_gb < 4.0:
-                log_step(f"Warning: low disk ({free_gb:.1f} GB free), skipping {label}.")
-                continue
-            msg = f"[{idx}/{total}] Downloading {label} ({free_gb:.1f} GB free) ..."
-            log_step(msg)
-            if update_run_status:
-                write_status("running", "models", msg, progress=(idx - 1) / max(1, total))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                dl = _hf_download_fast(
-                    repo_id=item["repo_id"],
-                    filename=item["filename"],
-                    revision=item["revision"],
-                    local_dir=str(target.parent),
-                )
-                if dl != target:
-                    dl.replace(target)
-            except Exception as exc:
-                log_step(f"Warning: failed downloading {label}: {exc}")
+            else:
+                free_gb = shutil.disk_usage("/content").free / (1024**3)
+                if free_gb < 6.0:
+                    log_step(f"Warning: low disk ({free_gb:.1f} GB free), skipping {label}.")
+                else:
+                    log_step(f"[{idx}/{total}] Downloading {label} ({free_gb:.1f} GB free) ...")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        dl = _hf_download_fast(
+                            repo_id=item["repo_id"],
+                            filename=item["filename"],
+                            revision=item["revision"],
+                            local_dir=str(target.parent),
+                        )
+                        if dl != target:
+                            dl.replace(target)
+                    except Exception as exc:
+                        log_step(f"Warning: failed downloading {label}: {exc}")
+            with progress_lock:
+                completed += 1
+                if update_run_status:
+                    write_status(
+                        "running",
+                        "models",
+                        f"Synced {completed}/{total}: {label}",
+                        progress=completed / max(1, total),
+                    )
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(_download_one, idx, item) for idx, item in enumerate(tasks, start=1)]
+            for f in as_completed(futs):
+                f.result()
+
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{COMFY_PORT}/object_info", timeout=10).read()
+            urllib.request.urlopen(f"http://127.0.0.1:{COMFY_PORT}/object_info", timeout=15).read()
         except Exception:
             pass
         log_step(f"Model sync complete ({total} files checked).")
