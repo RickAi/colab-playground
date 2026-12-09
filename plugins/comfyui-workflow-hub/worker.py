@@ -229,7 +229,11 @@ def _install_selected_workflows() -> list[Path]:
 
     if WF_QWEN_TO_H3:
         p = WF_DIR / "04_Qwen-Image-2.1_to_MiniMax-H3_I2V.json"
-        p.write_text(zlib.decompress(base64.b64decode(QWEN_TO_H3_Z64)).decode("utf-8"), encoding="utf-8")
+        wf_txt = zlib.decompress(base64.b64decode(QWEN_TO_H3_Z64)).decode("utf-8")
+        # Share the INT8 Qwen-Image-2.1 weights with 02/03 workflows (saves ~30 GB disk & VRAM).
+        wf_txt = wf_txt.replace("qwen_image_2.1_bf16.safetensors", "qwen_image_2.1_int8_convrot.safetensors")
+        wf_txt = wf_txt.replace("qwen3vl_8b_bf16.safetensors", "qwen3vl_8b_int8_convrot.safetensors")
+        p.write_text(wf_txt, encoding="utf-8")
         installed.append(p)
         log_step(f"Installed workflow: {p.name}")
 
@@ -369,25 +373,26 @@ def _collect_models_from_workflows(wf_paths: list[Path]) -> list[dict[str, Any]]
         )
 
     if WF_QWEN_TO_H3:
+        qwen_rev = "a8342359c61979b06a8dafb1a47991fe1f30e994"
         add_task(
-            "qwen_image_2.1_bf16.safetensors",
-            "Comfy-Org/Qwen-Image-2.1_ComfyUI",
-            "main",
-            "split_files/diffusion_models/qwen_image_2.1_bf16.safetensors",
+            "qwen_image_2.1_int8_convrot.safetensors",
+            "Comfy-Org/Qwen-Image-2.1",
+            qwen_rev,
+            "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
             MODELS_DIR / "diffusion_models",
         )
         add_task(
-            "qwen3vl_8b_bf16.safetensors",
-            "Comfy-Org/Qwen-Image-2.1_ComfyUI",
-            "main",
-            "split_files/text_encoders/qwen3vl_8b_bf16.safetensors",
+            "qwen3vl_8b_int8_convrot.safetensors",
+            "Comfy-Org/Qwen-Image-2.1",
+            qwen_rev,
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
             MODELS_DIR / "text_encoders",
         )
         add_task(
             "qwen_image_2.1_vae_bf16.safetensors",
-            "Comfy-Org/Qwen-Image-2.1_ComfyUI",
-            "main",
-            "split_files/vae/qwen_image_2.1_vae_bf16.safetensors",
+            "Comfy-Org/Qwen-Image-2.1",
+            qwen_rev,
+            "vae/qwen_image_2.1_vae_bf16.safetensors",
             MODELS_DIR / "vae",
         )
 
